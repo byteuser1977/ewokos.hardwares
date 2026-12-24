@@ -1,0 +1,13 @@
+{
+  "provider": "deepseek",
+  "base_url": "https://api.deepseek.com/v1",
+  "model": "deepseek-chat",
+  "api_key_file": "$HOME/.ai/key",
+  "timeout_ms": 30000,
+  "max_tokens": 512,
+  "temperature": 0,
+  "max_steps": 4,
+  "session_dir": "$HOME/.ai/sessions",
+  "allowed_roots": ["$HOME", "/tmp"],
+  "deny_read_paths": ["$HOME/.ai/key", "$HOME/.ai/sessions", "$HOME/.ai/audit.jsonl"]
+}

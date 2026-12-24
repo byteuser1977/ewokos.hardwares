@@ -1,0 +1,18 @@
+{
+  "require_confirmation": true,
+  "deny_commands": [
+    "reboot",
+    "halt",
+    "poweroff",
+    "shutdown",
+    "mkfs",
+    "passwd",
+    "su",
+    "sudo",
+    "mount",
+    "umount"
+  ],
+  "disabled_tools": ["write_file", "edit_file"],
+  "allowed_roots": ["$HOME", "/tmp"],
+  "deny_read_paths": ["$HOME/.ai/key", "$HOME/.ai/sessions", "$HOME/.ai/audit.jsonl"]
+}
