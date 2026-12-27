@@ -89,14 +89,33 @@ FS=ext3
 endif
 
 SD = root_$(ARCH).img
+EXT3_FEATURES = has_journal,ext_attr,resize_inode,dir_index,filetype,sparse_super,large_file
+BOOTFS_DIR ?= $(EWOKOS_ROOT_DIR)/tools/bootfs/raspix
+SDCARD_IMG ?= ewokos_sdcard.img
+SDCARD_SCRIPT = $(EWOKOS_ROOT_DIR)/tools/make_sdcard_img.py
+
+.PHONY: sd sdcard verify-sdcard
 sd:
-	@echo "\n====building ${FS} format sdcard image===="
+	@echo "\n====building ${FS} format sdcard rootfs image===="
 #512M ext2/ext3 sd
-	dd if=/dev/zero of=${SD} bs=1k count=512k
-#make ext2/ext3 fs with: block_size=4096 inode_size=128
-	mke2fs -t ${FS} -b 4096 -I 128 ${SD}
+	dd if=/dev/zero of=${SD} bs=1k count=512k status=none
+#make ext2/ext3 fs with: block_size=4096 inode_size=128; pin features accepted
+#by kernel ext3_validate_super() so host mke2fs.conf defaults cannot break boot.
+	mke2fs -q -F -t ${FS} -b 4096 -I 128 -L rootfs -O $(EXT3_FEATURES) ${SD}
 
 	cd $(FINAL_DIR); \
 	find . -type f | e2cp -ap -G0 -O0 -d ../${SD}:/
 
-	@echo "==== ${FS} format sdcard image created  ====\n"
+	@echo "==== ${FS} format rootfs image created  ====\n"
+
+# Full MBR SD card image (FAT32 bootfs + ext3 rootfs) with post-build checks.
+# Only depends on kernel + sd and packs the existing $(FINAL_DIR); it never
+# re-runs `make x`, so outputs installed by `make projs` stay intact.
+# Usage after `make x` and `make projs ...`: `make sdcard`.
+sdcard: kernel sd
+	python3 $(SDCARD_SCRIPT) --boot-dir $(BOOTFS_DIR) \
+		--kernel $(HW_KERNEL_DIR)/kernel8.img \
+		--rootfs $(SD) --out $(SDCARD_IMG)
+
+verify-sdcard:
+	python3 $(SDCARD_SCRIPT) --verify-image $(SDCARD_IMG)

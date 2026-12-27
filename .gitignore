@@ -32,3 +32,5 @@ efi/kernel.bin
 efi/boot.elf
 initramfs_aarch64.img
 gaokun3-usb.img
+*sdcard*.img
+*.img.sha256
