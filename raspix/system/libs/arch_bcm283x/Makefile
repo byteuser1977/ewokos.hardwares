@@ -36,6 +36,8 @@ LIB_ARCH_BCM283X_OBJS = $(ARCH)/src/framebuffer.o \
 	$(ARCH)/src/dsi1_host.o \
 	$(ARCH)/src/dsi1_hvs.o \
 	$(ARCH)/src/dsi1_pv.o \
+	$(ARCH)/src/pcie.o \
+	$(ARCH)/src/xhci.o \
 	$(ARCH)/src/dwc2.o
 
 ARCH_BCM283X = $(TARGET_DIR)/lib/libarch_bcm283x.a

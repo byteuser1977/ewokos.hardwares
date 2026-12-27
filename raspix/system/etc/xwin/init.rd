@@ -33,16 +33,27 @@
 @/bin/splash -m "start /dev/null" -p 50
 @/bin/ipcserv /drivers/nulld           /dev/null
 
+@/bin/splash -m "start sudod" -p 51
+@/bin/ipcserv /sbin/sudod
+
+@/bin/splash -m "start /dev/hid0" -p 52
+@/bin/ipcserv /drivers/raspix/usbhostd    /dev/hid0
+@/bin/splash -m "start /dev/keyb0" -p 54
+@/bin/ipcserv /drivers/raspix/hid_keybd   /dev/keyb0  /dev/hid0
+@/bin/splash -m "start /dev/mouse0" -p 56
+@/bin/ipcserv /drivers/raspix/hid_moused  /dev/mouse0 /dev/hid0
+@/bin/ipcserv /drivers/raspix/hid_touchd  /dev/touch0 /dev/hid0
+
 #@/bin/splash -m "start /dev/sound0" -p 55
 #@/bin/ipcserv /drivers/raspix/soundd           /dev/sound0
 # HDMI audio (Pi4/Pi3/PiZero2): use instead of the analog soundd above.
 #@/bin/ipcserv /drivers/raspix/hdmi_soundd      /dev/sound0
 
-#@/bin/splash -m "start /dev/wl0" -p 60
-#@/bin/ipcserv /drivers/raspix/wland          /dev/wl0
+@/bin/splash -m "start /dev/wl0" -p 60
+@/bin/ipcserv /drivers/raspix/wland          /dev/wl0
 
-#@/bin/splash -m "start /dev/net0" -p 70
-#@/bin/ipcserv /drivers/netd                  /dev/net0 /dev/wl0
+@/bin/splash -m "start /dev/net0" -p 70
+@/bin/ipcserv /drivers/netd                  /dev/net0 /dev/wl0
 
 @/bin/splash -m "start /dev/time" -p 80
 @/bin/ipcserv /drivers/timed    /dev/time
@@ -50,8 +61,8 @@
 #@/bin/splash -m "start telnetd" -p 83
 #@/bin/bgrun /sbin/telnetd
 
-#@/bin/splash -m "start sshd" -p 84
-#@/bin/bgrun /sbin/sshd
+@/bin/splash -m "start sshd" -p 84
+@/bin/bgrun /sbin/sshd
 
 #@/bin/splash -m "start /dev/bt0" -p 85
 #@/bin/ipcserv /drivers/raspix/btd    /dev/bt0
@@ -60,13 +71,14 @@
 #@/bin/splash -m "load fonts" -p 90
 #@/bin/load_font
 
-#@/bin/splash -m "start xtouch" -p 95
-#@/bin/bgrun /sbin/x/xtouch
+@/bin/splash -m "start x" -p 100
+@/bin/ipcserv /drivers/xserverd        /dev/x
+
+@/bin/bgrun /sbin/x/xtouch
+@/bin/bgrun /sbin/x/xmouse
+@/bin/bgrun /sbin/x/xim_none
 
 #@/bin/splash -m "start xim" -p 98
 #@/bin/bgrun /sbin/x/xim_vkey -h 168
-
-@/bin/splash -m "start x" -p 100
-@/bin/ipcserv /drivers/xserverd        /dev/x
 
 @/bin/bgrun /bin/x/xsession  misa

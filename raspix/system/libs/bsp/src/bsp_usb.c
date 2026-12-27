@@ -1,7 +1,15 @@
 /*
- * bsp_usb.c: raspix USB host abstraction on top of the polled DWC2 driver.
+ * bsp_usb.c: raspix USB host abstraction on top of the polled DWC2 and
+ * PCIe xHCI drivers.
  *
- * One root port, one addressed device per slot, no split transactions:
+ * BCM2711 boards (Pi 4 / CM4) have two host controllers: the VL805 xHCI
+ * on PCIe behind the BCM2711 root complex (the four type-A ports), and
+ * the built-in DWC2 OTG controller (the USB-C port). Pi 3 and earlier
+ * only have DWC2. Both are flattened into one 1-based root-port space:
+ * xHCI ports keep their indices (1..num_ports) and the DWC2 root port is
+ * appended last, so it stays port 1 on DWC2-only boards.
+ *
+ * DWC2 has one addressed device per slot and no split transactions:
  * FS/LS devices behind a high-speed hub cannot be served, and a board
  * whose 480Mbps data path is dead gets latched into FS/LS-only mode
  * (the state machine that used to live in usbhostd now sits here).
@@ -12,11 +20,16 @@
  */
 #include <usb/bsp_usb.h>
 #include <arch/bcm283x/dwc2.h>
+#include <arch/bcm283x/pcie.h>
+#include <arch/bcm283x/xhci.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
 #include <unistd.h>
+#include <sysinfo.h>
+#include <ewoksys/sys.h>
+#include <ewoksys/syscall.h>
 #include <ewoksys/mmio.h>
 #include <ewoksys/vfs.h>
 #include <ewoksys/proc.h>
@@ -24,7 +37,8 @@
 #include <ewoksys/klog.h>
 #include <ewoksys/usbmsc.h>
 
-#define BSP_USB_MAX_DEVS 8
+#define BSP_USB_MAX_DEVS 16
+#define BSP_USB_NUM_HCS 1
 
 /* interrupt-IN pacing: the shared layer passes bInterval through; a
    polled controller honours it as a floor and stretches it while the
@@ -40,6 +54,9 @@
 
 struct bsp_usb_dev {
     bool used;
+    /* true: owned by the DWC2 controller, the xhci_dev_t below is unused */
+    bool on_dwc2;
+    xhci_dev_t xdev;
     uint8_t addr;
     bool low_speed;
     uint8_t ctrl_mps;
@@ -52,6 +69,10 @@ struct bsp_usb_dev {
     uint32_t int_idle_polls;
 };
 
+static xhci_hc_t _hcs[BSP_USB_NUM_HCS];
+static ewokos_addr_t _xhci_bar_va = 0;
+static uint32_t _hc_dev_count[BSP_USB_NUM_HCS];
+static bool _hc_dirty[BSP_USB_NUM_HCS];
 static bsp_usb_dev_t _devs[BSP_USB_MAX_DEVS];
 static uint8_t _next_address = 2;
 static bool _prev_connected = false;
@@ -107,63 +128,212 @@ static inline void put_be32(void* p, uint32_t v) {
     b[3] = (uint8_t)v;
 }
 
+/* ---- controller helpers ---- */
+
+static int hc_index(xhci_hc_t* hc) {
+    for (int i = 0; i < BSP_USB_NUM_HCS; ++i) {
+        if (&_hcs[i] == hc) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int xhci_port_count(void) {
+    return _hcs[0].present ? (int)_hcs[0].num_ports : 0;
+}
+
+/* DWC2 root port always sits last, so on DWC2-only boards it stays port 1 */
+static bool port_is_dwc2(int port) {
+    return port == xhci_port_count() + 1;
+}
+
+static xhci_hc_t* port_to_hc(int port, int* hc_port) {
+    if (!_hcs[0].present || port < 1 || port > (int)_hcs[0].num_ports) {
+        return NULL;
+    }
+    if (hc_port != NULL) {
+        *hc_port = port;
+    }
+    return &_hcs[0];
+}
+
+static int speed_to_xhci(int speed) {
+    switch (speed) {
+    case BSP_USB_SPEED_LOW:
+        return XHCI_SPEED_LOW;
+    case BSP_USB_SPEED_FULL:
+        return XHCI_SPEED_FULL;
+    case BSP_USB_SPEED_HIGH:
+        return XHCI_SPEED_HIGH;
+    default:
+        return XHCI_SPEED_FULL;
+    }
+}
+
+static int speed_from_xhci(int speed) {
+    switch (speed) {
+    case XHCI_SPEED_LOW:
+        return BSP_USB_SPEED_LOW;
+    case XHCI_SPEED_HIGH:
+    case XHCI_SPEED_SUPER:
+        return BSP_USB_SPEED_HIGH;
+    default:
+        return BSP_USB_SPEED_FULL;
+    }
+}
+
+/*
+ * Bring up the BCM2711 PCIe RC and the VL805 xHCI behind it. Only boards
+ * whose peripheral window starts at 0xfe000000 (BCM2711: Pi 4/CM4) have
+ * this controller; on Pi 3 and earlier 0xfd500000 is not a peripheral and
+ * must never be touched. Never fails hard: a failure leaves the board on
+ * the DWC2 path (or usb-less).
+ */
+static int xhci_bring_up(const sys_info_t* sysinfo) {
+    if (sysinfo->mmio.phy_base != 0xfe000000ULL) {
+        return -1;
+    }
+    ewokos_addr_t rc_va = _mmio_base + BCM2711_PCIE_RC_VA_OFF;
+    if (syscall3(SYS_MEM_MAP, rc_va,
+            (ewokos_addr_t)BCM2711_PCIE_RC_PHY,
+            BCM2711_PCIE_RC_SIZE) != rc_va) {
+        slog("bsp_usb: pcie rc map failed, no xhci\n");
+        return -1;
+    }
+
+    /* inbound DMA viewport: min(RAM, 3GB) rounded up to a power of two */
+    uint64_t mem = sysinfo->total_phy_mem_size;
+    if (mem == 0) {
+        mem = 1024ull * 1024 * 1024;
+    }
+    if (mem > 3ull * 1024 * 1024 * 1024) {
+        mem = 3ull * 1024 * 1024 * 1024;
+    }
+    uint64_t inbound = 4096;
+    while (inbound < mem) {
+        inbound <<= 1;
+    }
+
+    if (bcm2711_pcie_init(rc_va, inbound) != 0) {
+        slog("bsp_usb: pcie init failed, no xhci\n");
+        return -1;
+    }
+
+    ewokos_addr_t bar_va = _mmio_base + BCM2711_PCIE_BAR_VA_OFF;
+    if (syscall3(SYS_MEM_MAP, bar_va,
+            (ewokos_addr_t)BCM2711_PCIE_WIN0_CPU,
+            BCM2711_PCIE_XHCI_BAR_SIZE) != bar_va) {
+        slog("bsp_usb: xhci bar map failed\n");
+        return -1;
+    }
+    if (xhci_dma_init() != 0) {
+        slog("bsp_usb: xhci dma init failed\n");
+        return -1;
+    }
+    if (xhci_init(&_hcs[0], 0, bar_va) != 0) {
+        slog("bsp_usb: xhci init failed\n");
+        return -1;
+    }
+    _xhci_bar_va = bar_va;
+    return 0;
+}
+
 /* ---- init / poll ---- */
 
 int bsp_usb_init(void) {
+    sys_info_t sysinfo;
     ewokos_addr_t base = mmio_map();
     if (base == 0) {
         slog("bsp_usb: mmio_map failed, running without usb\n");
         return 0;
     }
+    memset(_devs, 0, sizeof(_devs));
+    memset(_hc_dev_count, 0, sizeof(_hc_dev_count));
+    memset(_hc_dirty, 0, sizeof(_hc_dirty));
+    if (sys_get_sys_info(&sysinfo) == 0) {
+        if (xhci_bring_up(&sysinfo) == 0) {
+            slog("bsp_usb: xhci ready root_ports=%d\n", xhci_port_count());
+        }
+    }
     if (dwc2_init(base) != 0) {
-        slog("bsp_usb: dwc2 init failed, running without usb\n");
+        slog("bsp_usb: dwc2 init failed%s\n",
+                _hcs[0].present ? "" : ", running without usb");
     }
     return 0;
 }
 
 int bsp_usb_reinit(void) {
-    if (!dwc2_ready()) {
-        return -1;
+    bool found = false;
+
+    if (_hcs[0].present) {
+        memset(_devs, 0, sizeof(_devs));
+        memset(_hc_dev_count, 0, sizeof(_hc_dev_count));
+        _hc_dirty[0] = true;
+        if (xhci_init(&_hcs[0], 0, _xhci_bar_va) == 0) {
+            found = true;
+        }
+        else {
+            slog("bsp_usb: xhci reinit failed\n");
+        }
     }
-    /* a re-init drops every device: the controller forgets all addresses,
-       so the policy layer must re-enumerate the tree from scratch */
-    memset(_devs, 0, sizeof(_devs));
-    _next_address = 2;
-    _prev_connected = false;
-    _reset_fail_streak = 0;
-    _pending_hs = false;
-    _hs_txerr_streak = 0;
-    /* carry a proven latch across the re-init, and tell the controller about
-       it. These two used to drift apart here -- this flag cleared while
-       dwc2's own stayed set -- which left the effective link speed
-       depending on whichever path happened to run last */
-    _fs_only = _fs_only_sticky;
-    dwc2_force_fs_only(_fs_only_sticky);
-    if (dwc2_reinit() != 0) {
-        slog("bsp_usb: core reinit failed\n");
-        return -1;
+    if (dwc2_ready()) {
+        /* a re-init drops every device: the controller forgets all addresses,
+           so the policy layer must re-enumerate the tree from scratch */
+        memset(_devs, 0, sizeof(_devs));
+        _next_address = 2;
+        _prev_connected = false;
+        _reset_fail_streak = 0;
+        _pending_hs = false;
+        _hs_txerr_streak = 0;
+        /* carry a proven latch across the re-init, and tell the controller
+           about it. These two used to drift apart here -- this flag cleared
+           while dwc2's own stayed set -- which left the effective link speed
+           depending on whichever path happened to run last */
+        _fs_only = _fs_only_sticky;
+        dwc2_force_fs_only(_fs_only_sticky);
+        if (dwc2_reinit() != 0) {
+            slog("bsp_usb: core reinit failed\n");
+        }
+        else {
+            found = true;
+        }
     }
-    return 0;
+    return found ? 0 : -1;
 }
 
 void bsp_usb_poll(void) {
-    /* everything is polled on demand; nothing to drain */
+    if (!_hcs[0].present) {
+        return;
+    }
+    if (_hc_dev_count[0] == 0 && !_hc_dirty[0]) {
+        return;
+    }
+    _hc_dirty[0] = false;
+    xhci_process_events(&_hcs[0]);
 }
 
-/* ---- root port (single) ---- */
+/* ---- root ports ---- */
 
 int bsp_usb_root_port_count(void) {
-    return 1;
+    return xhci_port_count() + 1;
 }
 
 bool bsp_usb_root_port_connected(int port) {
-    if (port != 1) {
+    int hc_port;
+    xhci_hc_t* hc;
+
+    if (port_is_dwc2(port)) {
+        return dwc2_ready() && dwc2_port_connected();
+    }
+    hc = port_to_hc(port, &hc_port);
+    if (hc == NULL) {
         return false;
     }
-    return dwc2_port_connected();
+    return xhci_port_connected(hc, hc_port);
 }
 
-uint32_t bsp_usb_root_port_changes(void) {
+static uint32_t dwc2_take_changes(void) {
     bool conn;
     uint32_t changed;
 
@@ -193,10 +363,22 @@ uint32_t bsp_usb_root_port_changes(void) {
     return changed;
 }
 
-int bsp_usb_root_port_reset(int port) {
+uint32_t bsp_usb_root_port_changes(void) {
+    uint32_t changes = 0;
+    int shift = 0;
+
+    if (_hcs[0].present) {
+        changes |= xhci_port_take_changes(&_hcs[0]) << shift;
+        shift += (int)_hcs[0].num_ports;
+    }
+    changes |= dwc2_take_changes() << shift;
+    return changes;
+}
+
+static int dwc2_port_reset(void) {
     int speed;
 
-    if (port != 1 || !dwc2_ready()) {
+    if (!dwc2_ready()) {
         return -1;
     }
     _next_address = 2;
@@ -216,21 +398,31 @@ int bsp_usb_root_port_reset(int port) {
     return speed;
 }
 
+int bsp_usb_root_port_reset(int port) {
+    int hc_port;
+    xhci_hc_t* hc;
+    int speed;
+
+    if (port_is_dwc2(port)) {
+        return dwc2_port_reset();
+    }
+    hc = port_to_hc(port, &hc_port);
+    if (hc == NULL) {
+        return -1;
+    }
+    speed = xhci_port_reset(hc, hc_port);
+    if (speed < 0) {
+        return -1;
+    }
+    return speed_from_xhci(speed);
+}
+
 /* ---- device lifecycle ---- */
 
-bsp_usb_dev_t* bsp_usb_device_attach(int root_port, int speed,
-        bsp_usb_dev_t* parent_hub, int hub_port) {
-    bsp_usb_dev_t* dev = NULL;
-    usb_setup_pkt_t setup;
-    uint8_t addr;
-    uint8_t ep0_mps;
-
-    (void)parent_hub;
-    (void)hub_port; /* the topology is inferred from _pending_hs + speed */
-    if (root_port != 1 || !dwc2_ready()) {
-        return NULL;
-    }
-
+/* FS/LS device behind a high-speed hub (or a flaky 480Mbps path): latch
+   FS-only and re-init. Returns false when the controller was re-inited and
+   the policy layer must re-walk the tree from the root. */
+static bool dwc2_attach_prepare(int speed) {
     /*
      * No split transactions (see arch_bcm283x/dwc2.h): an FS/LS child of a
      * high-speed hub can never be served, so the SETUP below is guaranteed
@@ -262,18 +454,15 @@ bsp_usb_dev_t* bsp_usb_device_attach(int root_port, int speed,
         _reset_fail_streak = 0;
         _pending_hs = false;
         (void)dwc2_reinit();
-        return NULL;
+        return false;
     }
+    return true;
+}
 
-    for (int i = 0; i < BSP_USB_MAX_DEVS; ++i) {
-        if (!_devs[i].used) {
-            dev = &_devs[i];
-            break;
-        }
-    }
-    if (dev == NULL) {
-        return NULL;
-    }
+static int dwc2_device_attach(bsp_usb_dev_t* dev, int speed) {
+    usb_setup_pkt_t setup;
+    uint8_t addr;
+    uint8_t ep0_mps;
 
     addr = _next_address++;
     if (addr == 0 || addr > 126) {
@@ -374,22 +563,101 @@ bsp_usb_dev_t* bsp_usb_device_attach(int root_port, int speed,
         else if (!txerr || stage != DWC2_XFER_STAGE_SETUP) {
             _hs_txerr_streak = 0;
         }
-        return NULL;
+        return -1;
     }
     _hs_txerr_streak = 0;
     usleep(10000); /* USB spec: new address is valid after 2ms */
 
     memset(dev, 0, sizeof(*dev));
     dev->used = true;
+    dev->on_dwc2 = true;
     dev->addr = addr;
     dev->low_speed = (speed == BSP_USB_SPEED_LOW);
     dev->ctrl_mps = ep0_mps;
+    return 0;
+}
+
+bsp_usb_dev_t* bsp_usb_device_attach(int root_port, int speed,
+        bsp_usb_dev_t* parent_hub, int hub_port) {
+    bool on_dwc2;
+    xhci_hc_t* hc = NULL;
+    int hc_port = 0;
+    bsp_usb_dev_t* dev = NULL;
+
+    /*
+     * Routing: a device behind a hub belongs to whichever controller owns
+     * the hub, a root device to the controller that owns its port.
+     */
+    if (parent_hub != NULL) {
+        on_dwc2 = parent_hub->on_dwc2;
+        if (!on_dwc2) {
+            hc = parent_hub->xdev.hc;
+            hc_port = parent_hub->xdev.root_port;
+        }
+    }
+    else if (port_is_dwc2(root_port)) {
+        on_dwc2 = true;
+    }
+    else {
+        on_dwc2 = false;
+        hc = port_to_hc(root_port, &hc_port);
+        if (hc == NULL) {
+            return NULL;
+        }
+    }
+
+    if (on_dwc2) {
+        if (!dwc2_ready() || !dwc2_attach_prepare(speed)) {
+            return NULL;
+        }
+    }
+
+    for (int i = 0; i < BSP_USB_MAX_DEVS; ++i) {
+        if (!_devs[i].used) {
+            dev = &_devs[i];
+            break;
+        }
+    }
+    if (dev == NULL) {
+        return NULL;
+    }
+    memset(dev, 0, sizeof(*dev));
+
+    if (on_dwc2) {
+        if (dwc2_device_attach(dev, speed) != 0) {
+            memset(dev, 0, sizeof(*dev));
+            return NULL;
+        }
+        return dev;
+    }
+
+    if (xhci_device_attach(hc, hc_port, speed_to_xhci(speed),
+            parent_hub != NULL ? &parent_hub->xdev : NULL, hub_port,
+            &dev->xdev) != 0) {
+        memset(dev, 0, sizeof(*dev));
+        return NULL;
+    }
+    dev->used = true;
+    int idx = hc_index(dev->xdev.hc);
+    if (idx >= 0) {
+        _hc_dev_count[idx]++;
+    }
     return dev;
 }
 
 void bsp_usb_device_detach(bsp_usb_dev_t* dev) {
     if (dev == NULL || !dev->used) {
         return;
+    }
+    if (dev->on_dwc2) {
+        memset(dev, 0, sizeof(*dev));
+        return;
+    }
+    int idx = hc_index(dev->xdev.hc);
+    xhci_device_detach(&dev->xdev);
+    if (idx >= 0 && _hc_dev_count[idx] > 0) {
+        _hc_dev_count[idx]--;
+        _hc_dirty[idx] = true;
     }
     memset(dev, 0, sizeof(*dev));
 }
@@ -398,16 +666,23 @@ int bsp_usb_device_update_mps0(bsp_usb_dev_t* dev, uint8_t mps0) {
     if (dev == NULL || !dev->used) {
         return -1;
     }
-    dev->ctrl_mps = mps0;
-    return 0;
+    if (dev->on_dwc2) {
+        dev->ctrl_mps = mps0;
+        return 0;
+    }
+    return xhci_update_mps0(&dev->xdev, mps0);
 }
 
-/* no TT bookkeeping needed: devices behind an FS hub are reached by
-   their own address, FS/LS behind a HS hub is simply impossible here */
 int bsp_usb_device_configure_hub(bsp_usb_dev_t* dev, int num_ports) {
-    (void)dev;
-    (void)num_ports;
-    return 0;
+    if (dev == NULL || !dev->used) {
+        return -1;
+    }
+    if (dev->on_dwc2) {
+        /* no TT bookkeeping needed: devices behind an FS hub are reached by
+           their own address, FS/LS behind a HS hub is simply impossible here */
+        return 0;
+    }
+    return xhci_configure_hub(&dev->xdev, num_ports);
 }
 
 /* ---- transfers ---- */
@@ -417,8 +692,11 @@ int bsp_usb_control_xfer(bsp_usb_dev_t* dev, const usb_setup_pkt_t* setup,
     if (dev == NULL || !dev->used) {
         return -1;
     }
-    return dwc2_control_xfer(dev->addr, dev->low_speed, dev->ctrl_mps,
-            setup, data, dir_in);
+    if (dev->on_dwc2) {
+        return dwc2_control_xfer(dev->addr, dev->low_speed, dev->ctrl_mps,
+                setup, data, dir_in);
+    }
+    return xhci_control_xfer(&dev->xdev, setup, data, dir_in);
 }
 
 int bsp_usb_int_in_open(bsp_usb_dev_t* dev, uint8_t ep_addr, uint16_t mps,
@@ -427,6 +705,9 @@ int bsp_usb_int_in_open(bsp_usb_dev_t* dev, uint8_t ep_addr, uint16_t mps,
 
     if (dev == NULL || !dev->used) {
         return -1;
+    }
+    if (!dev->on_dwc2) {
+        return xhci_int_in_open(&dev->xdev, ep_addr, mps, interval);
     }
     iv = interval == 0 ? 10u : interval;
     if (iv < BSP_USB_INT_MIN_INTERVAL_MS) {
@@ -460,13 +741,12 @@ static uint32_t int_in_interval(const bsp_usb_dev_t* dev) {
     return iv;
 }
 
-int bsp_usb_int_in_poll(bsp_usb_dev_t* dev, uint8_t ep_addr, void* buf,
+static int dwc2_int_in_poll(bsp_usb_dev_t* dev, uint8_t ep_addr, void* buf,
         int size) {
     uint64_t now;
     int ret;
 
-    if (dev == NULL || !dev->used || dev->int_ep_addr != ep_addr ||
-            dev->int_mps == 0) {
+    if (dev->int_ep_addr != ep_addr || dev->int_mps == 0) {
         return 0;
     }
     now = kernel_tic_ms(0);
@@ -492,6 +772,17 @@ int bsp_usb_int_in_poll(bsp_usb_dev_t* dev, uint8_t ep_addr, void* buf,
     }
     dev->int_idle_polls++;
     return -1;
+}
+
+int bsp_usb_int_in_poll(bsp_usb_dev_t* dev, uint8_t ep_addr, void* buf,
+        int size) {
+    if (dev == NULL || !dev->used) {
+        return -1;
+    }
+    if (dev->on_dwc2) {
+        return dwc2_int_in_poll(dev, ep_addr, buf, size);
+    }
+    return xhci_int_in_poll(&dev->xdev, ep_addr, buf, size);
 }
 
 /* generic bulk API stays stubbed: the MSC path below uses dwc2's
@@ -536,7 +827,7 @@ int bsp_usb_ep_clear_halt(bsp_usb_dev_t* dev, uint8_t ep_addr) {
     setup.wValue = USB_FEAT_ENDPOINT_HALT;
     setup.wIndex = ep_addr;
     ret = bsp_usb_control_xfer(dev, &setup, NULL, false);
-    if (dev->int_ep_addr == ep_addr) {
+    if (dev->on_dwc2 && dev->int_ep_addr == ep_addr) {
         dev->int_toggle = 0;
     }
     return ret;
@@ -788,7 +1079,8 @@ int bsp_usb_msc_probe(bsp_usb_dev_t* dev, const uint8_t* cfg, int cfg_len) {
     uint8_t ep_in = 0, ep_out = 0;
     uint16_t mps_in = 0, mps_out = 0;
 
-    if (dev == NULL || cfg == NULL || _msc.claimed || _msc.ready) {
+    if (dev == NULL || !dev->on_dwc2 || cfg == NULL || _msc.claimed ||
+            _msc.ready) {
         return -1;
     }
 
