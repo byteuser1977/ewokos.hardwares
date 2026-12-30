@@ -345,7 +345,7 @@ static void gr_topology(void) {
         for (uint32_t t = 0; t < ntpc; t++)
             if (!(fuse_tpc & (1u << t)))
                 mask |= 1u << t;
-        uint32_t fs = ga10b_rd(GA10B_GR_GPC0_FS + i * GA10B_GPC_STRIDE);
+        uint32_t fs = ga10b_rd(GA10B_GR_GPC0_FS + gr.gpc_count * GA10B_GPC_STRIDE);
         uint32_t avail = fs & 0x1fu;   /* num_available_tpcs */
         if (ga10b.hw && avail != 0)
             while (popcount32(mask) > avail)

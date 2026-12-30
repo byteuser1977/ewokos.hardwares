@@ -17,6 +17,7 @@
 #define SHT_NOTE     7
 #define SHT_NOBITS   8
 #define SHT_KUDA_INFO 0x70000000u
+#define SHT_KUDA_COMPAT 0x70000086u
 #define SHF_EXECINSTR 0x4
 #define STT_FUNC  2
 #define STB_GLOBAL 1
@@ -127,6 +128,29 @@ static const uint8_t tkinfo_sm87[164] = {
     0x2d,0x61,0x72,0x63,0x68,0x20,0x73,0x6d,0x5f,0x38,0x37,0x20,0x2d,0x6d,0x20,0x36,
     0x34,0x20,0,0,
 };
+static const uint8_t compat_sm121a[36] = {
+    0x02,0x09,0x01,0x00, 0x02,0x0c,0x00,0x00, 0x02,0x02,0x01,0x00,
+    0x03,0x0d,0x01,0x01, 0x02,0x03,0x00,0x00, 0x04,0x0b,0x08,0x00,
+    0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x03,0x0e,0x40,0x04,
+};
+
+static const uint8_t tkinfo_sm121a[168] = {
+    0x0c,0x00,0x00,0x00,0x90,0x00,0x00,0x00,0xd0,0x07,0x00,0x00,0x4e,0x56,0x49,0x44,
+    0x49,0x41,0x20,0x43,0x6f,0x72,0x70,0x00,0x02,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x01,0x00,0x00,0x00,0x07,0x00,0x00,0x00,0x36,0x00,0x00,0x00,0x60,0x00,0x00,0x00,
+    0x00,0x70,0x74,0x78,0x61,0x73,0x00,0x43,0x75,0x64,0x61,0x20,0x63,0x6f,0x6d,0x70,
+    0x69,0x6c,0x61,0x74,0x69,0x6f,0x6e,0x20,0x74,0x6f,0x6f,0x6c,0x73,0x2c,0x20,0x72,
+    0x65,0x6c,0x65,0x61,0x73,0x65,0x20,0x31,0x33,0x2e,0x35,0x2c,0x20,0x56,0x31,0x33,
+    0x2e,0x35,0x2e,0x33,0x37,0x00,0x42,0x75,0x69,0x6c,0x64,0x20,0x63,0x75,0x64,0x61,
+    0x5f,0x31,0x33,0x2e,0x35,0x2e,0x72,0x31,0x33,0x2e,0x35,0x2f,0x63,0x6f,0x6d,0x70,
+    0x69,0x6c,0x65,0x72,0x2e,0x33,0x39,0x31,0x32,0x35,0x37,0x33,0x33,0x5f,0x30,0x00,
+    0x2d,0x61,0x72,0x63,0x68,0x20,0x73,0x6d,0x5f,0x31,0x32,0x31,0x61,0x20,0x2d,0x6d,
+    0x20,0x36,0x34,0x20,0x00,0x00,0x00,0x00,
+};
+
+static int g_cubin_sm = 87;
+void nv_cubin_set_target(int sm) { g_cubin_sm = sm; }
+
 
 /* per-kernel .nv.info.<name> attributes */
 static int kernel_info(arena* kinfo, const struct nv_cubin_kernel* k) {
@@ -168,7 +192,7 @@ uint32_t nv_cubin_build_multi(const struct nv_cubin_kernel* ks, uint32_t nk,
         if (!ks[i].sass || !ks[i].name || !ks[i].name[0]) return 0;
 
     krec* kr = calloc(nk, sizeof(krec));
-    shdr* sh = calloc(7 + 4 * nk, sizeof(shdr));
+    shdr* sh = calloc(8 + 4 * nk, sizeof(shdr));
     if (!kr || !sh) { free(kr); free(sh); return 0; }
 
     /* ---- section name table ---- */
@@ -187,6 +211,7 @@ uint32_t nv_cubin_build_multi(const struct nv_cubin_kernel* ks, uint32_t nk,
     uint32_t n_ginfo = str_add(&shstr, ".nv.info");
     uint32_t n_tkinfo = str_add(&shstr, ".note.nv.tkinfo");
     uint32_t n_cuinfo = str_add(&shstr, ".note.nv.cuinfo");
+    uint32_t n_compat = str_add(&shstr, ".nv.compat");
     for (uint32_t i = 0; i < nk; i++) {
         snprintf(nm, sizeof(nm), ".nv.constant0.%s", ks[i].name);
         kr[i].n_const = str_add(&shstr, nm);
@@ -262,8 +287,13 @@ uint32_t nv_cubin_build_multi(const struct nv_cubin_kernel* ks, uint32_t nk,
     (void)idx_ginfo;
 
     sh[ns].name_off = n_tkinfo; sh[ns].type = SHT_NOTE;
-    sh[ns].offset = ar_put(&body, tkinfo_sm87, sizeof(tkinfo_sm87), 4);
-    sh[ns].size = sizeof(tkinfo_sm87); sh[ns].addralign = 4; ns++;
+    {
+        const uint8_t *tk = (g_cubin_sm >= 100) ? tkinfo_sm121a : tkinfo_sm87;
+        uint32_t tk_n = (g_cubin_sm >= 100) ? (uint32_t)sizeof(tkinfo_sm121a)
+                                            : (uint32_t)sizeof(tkinfo_sm87);
+        sh[ns].offset = ar_put(&body, tk, tk_n, 4);
+        sh[ns].size = tk_n; sh[ns].addralign = 4; ns++;
+    }
 
     /* .note.nv.cuinfo: nvdisasm/cuobjdump read the target arch from this note
      * (name "NVIDIA Corp", type 1000, desc u16[4]={2, sm, 135, 0}); measured
@@ -271,11 +301,17 @@ uint32_t nv_cubin_build_multi(const struct nv_cubin_kernel* ks, uint32_t nk,
     uint8_t cuinfo[32];
     wr32(cuinfo + 0, 12); wr32(cuinfo + 4, 8); wr32(cuinfo + 8, 1000);
     memcpy(cuinfo + 12, "NVIDIA Corp", 12);
-    wr16(cuinfo + 24, 2); wr16(cuinfo + 26, 87);
+    wr16(cuinfo + 24, 2); wr16(cuinfo + 26, (uint16_t)g_cubin_sm);
     wr16(cuinfo + 28, 135); wr16(cuinfo + 30, 0);
     sh[ns].name_off = n_cuinfo; sh[ns].type = SHT_NOTE;
     sh[ns].offset = ar_put(&body, cuinfo, sizeof(cuinfo), 4);
     sh[ns].size = sizeof(cuinfo); sh[ns].addralign = 4; ns++;
+
+    if (g_cubin_sm >= 100) {
+        sh[ns].name_off = n_compat; sh[ns].type = SHT_KUDA_COMPAT;
+        sh[ns].offset = ar_put(&body, compat_sm121a, sizeof(compat_sm121a), 4);
+        sh[ns].size = sizeof(compat_sm121a); sh[ns].addralign = 4; ns++;
+    }
 
     for (uint32_t i = 0; i < nk; i++) {
         sh[ns].name_off = kr[i].n_const; sh[ns].type = SHT_PROGBITS;
@@ -341,7 +377,8 @@ uint32_t nv_cubin_build_multi(const struct nv_cubin_kernel* ks, uint32_t nk,
             /* e_flags: sm_87 in bits 15:8 (abiversion 8); 0x06000004 is the KUDA
              * ELF scaffold nvdisasm requires (measured from nvcc 13.5 sm_87
              * cubins). */
-            wr32(out + 48, 0x06000004u | (87u << 8));
+            wr32(out + 48, (g_cubin_sm >= 100 ? 0x06000002u : 0x06000004u) |
+                            ((uint32_t)g_cubin_sm << 8));
             wr64(out + 40, 64 + shtab_off);  /* e_shoff */
             wr16(out + 52, 64);  /* e_ehsize */
             wr16(out + 58, 64);  /* e_shentsize */

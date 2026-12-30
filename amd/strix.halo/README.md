@@ -22,6 +22,7 @@ machine types.
 | Storage | NVMe (root partition p2 ext3); also SDHCI/RTS525A card reader |
 | Network | RTL8125 2.5GbE + AQC113 10GbE; MT7925 Wi-Fi/BT |
 | Display | DCN35, GOP framebuffer, 4K scan-out |
+| Video | VCN 4.0.6: H.264/HEVC/VP9/AV1 decode; H.264/HEVC/AV1 encode (AV1 Main/Main10) |
 | Input | USB HID keyboard/mouse (xHCI/UHCI) |
 | Firmware | UEFI (default) or Legacy BIOS |
 
@@ -36,7 +37,8 @@ kernel/               EwokOS kernel
   config.mk           Kernel configuration
 system/               Board userspace and drivers
   libs/bsp/           Board BSP: PCIe, NVMe/AHCI, xHCI, NICs, Wi-Fi/BT,
-                      DCN display, gfx1151 compute/G2D/G3D, NPU, audio
+                      DCN display, gfx1151 compute/G2D/G3D, VCN video codecs,
+                      NPU, audio
   libs/kuda/          KUDA BSP backends for gfx1151 (exclusive + g2dd
                       transport) and op-image build entry
   libs/gfx1151compiler/ Precompiled gfx1151 backend for portablegl
@@ -185,6 +187,23 @@ make run-q35        # BIOS, -M q35
 make run-uefi-q35   # UEFI, -M q35
 make run-xhci       # xHCI keyboard/mouse
 ```
+
+## Video codecs
+
+The VCN 4.0.6 engine is driven directly by the board BSP
+(`system/libs/bsp/src/bsp_amdgpu_gpu.c` and `ac_vcn_*`); no handoff to a
+shared userspace codec framework is required.
+
+- **Decode:** H.264, HEVC Main/Main10, VP9 (8-bit and P010 profile 2) and
+  AV1 Main/Main10, with packed NV12/P010 and direct zero-copy output APIs.
+- **Encode:** H.264 baseline and HEVC Main/Main10 fixed-QP IDR/P; AV1 Main
+  8-bit (NV12) and Main10 (P010) key/P with hardware OBU instruction
+  generation, reference slots, order hints and refresh flags.
+- **Verification:** AV1 8-bit and 10-bit 5-frame streams produced on the
+  board decode cleanly through Linux `ffmpeg`/`libdav1d`; 256x256 AV1 P
+  frames take about 0.26–0.32 ms of hardware time. Rate-control, B-frame
+  and player/FFmpeg encode integration remain on the task list in
+  `docs/driver-optimization-tasks.md`.
 
 ## GPU and LLM
 

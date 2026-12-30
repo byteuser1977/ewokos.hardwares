@@ -32,6 +32,7 @@ typedef struct { fsinfo_t info; int flags; } fsfile_t;
 #define FS_IS_TYPE(t,k) ((t)==(k))
 #define VFS_UPDATE_DATA 1
 #define VFS_ERR_RETRY (-2)
+static uint32_t sd_get_block_size(void) { return 4096; }
 static EXT3_INODE disk_inode;
 static inode_cache_t cached_inode;
 static bool cache_hit, inode_error, _boot_mode;
@@ -60,7 +61,7 @@ static int vfs_seek(int fd,off_t off) { assert(fd==3);position=off;return 0; }
 #include "functions.c"
 static void reset(void) { locks=reads=direct_reads=physical_reads=publications=updates=writes=0;position=0;cache_hit=inode_error=_boot_mode=no_file=backing_changed=false;disk_inode.size=cached_inode.inode.size=24;file=(fsfile_t){0};file.info=(fsinfo_t){.data=9,.node=7,.type=FS_TYPE_FILE};write_result=24; }
 int main(void) {
-    uint8_t data[64]; ext3_t fs={0}; fsinfo_t info;
+    uint8_t data[4096]; ext3_t fs={0}; fsinfo_t info;
     reset();info=file.info;
     assert(sdext_read_inner(NULL,3,1,&info,data,0,64,0,&fs)==24 && data[23]==0x5a && !locks && last_file_size==24);
     reset();cache_hit=true;info=file.info;info.stat.size=999;
@@ -73,8 +74,10 @@ int main(void) {
     assert(sdext_read_inner(NULL,3,1,&info,data,0,64,(off_t)(1ULL<<32),&fs)==24 && (uint64_t)last_file_size==(1ULL<<32)+24);
     reset();_boot_mode=true;info=file.info;
     assert(sdext_read_inner(NULL,3,1,&info,data,0,64,0,&fs)==24 && direct_reads==1);
-    reset();info=file.info;fs.read_blocks_phys=&fs;
-    assert(sdext_read_inner(NULL,3,1,&info,data,0x10000,64,0,&fs)==24 && physical_reads==1);
+    reset();disk_inode.size=4096;info=file.info;info.stat.size=4096;fs.read_blocks_phys=&fs;
+    assert(sdext_read_inner(NULL,3,1,&info,data,0x10000,4096,0,&fs)==4096 && physical_reads==1);
+    reset();disk_inode.size=4096;info=file.info;info.stat.size=4096;fs.read_blocks_phys=&fs;
+    assert(sdext_read_inner(NULL,3,1,&info,data,0x10000,64,0,&fs)==-1 && errno==EINVAL && !physical_reads);
     reset();inode_error=true;info=file.info;
     assert(sdext_read_inner(NULL,3,1,&info,data,0,64,0,&fs)==-1 && !locks);
     reset();info=file.info;

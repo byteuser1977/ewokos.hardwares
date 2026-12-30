@@ -9,6 +9,17 @@
 #include <limits.h>
 
 /* ---- bit field helpers -------------------------------------------------- */
+static int g_sm = 87;
+static const struct nv_hw_profile *g_hw = NULL;
+void nv_sass_set_arch(int sm) {
+    g_sm = sm;
+    g_hw = (sm >= 100) ? nv_hw_gb10() : nv_hw_ga10b();
+}
+static const struct nv_hw_profile *sass_hw(void) {
+    if (!g_hw) nv_sass_set_arch(g_sm);
+    return g_hw;
+}
+
 void nv_set_field(uint32_t w[4], unsigned lo, unsigned hi, uint64_t val) {
     unsigned n = hi - lo;
     uint64_t mask = (n >= 64) ? ~0ull : ((1ull << n) - 1);
@@ -174,6 +185,19 @@ static void finish(uint32_t out[4], nv_ctrl c) {
 /* ---- MOV ---------------------------------------------------------------- */
 void nv_mov(uint32_t out[4], uint8_t dst, nv_src src, nv_ctrl c) {
     memset(out, 0, 16);
+    if (g_sm >= 100 && src.kind == NV_SRC_CB) {
+        /* Blackwell removed ALU constant-bank operands; use LDC. */
+        nv_set_field(out, 0, 12, 0xb82);
+        set_dst(out, dst);
+        nv_set_field(out, 24, 32, NV_RZ);
+        nv_set_field(out, 78, 80, 0);
+        nv_set_field(out, 91, 92, 0);
+        nv_set_field(out, 54, 59, src.cb_buf);
+        nv_set_field(out, 38, 54, src.cb_off);
+        nv_set_field(out, 73, 76, NV_MT_B32);
+        finish(out, c);
+        return;
+    }
     encode_alu(out, 0x002, dst, nv_none(), src, nv_none(), 1, 0);
     nv_set_field(out, 72, 76, 0xf);   /* quad_lanes = all lanes */
     finish(out, c);
@@ -197,6 +221,26 @@ void nv_lea(uint32_t out[4], uint8_t dst, nv_src a, nv_src b, int shift,
     set_pred_dst(out, 81, NV_PT);
     nv_pred p = { NV_PT, 1 };
     set_pred_src(out, 87, 90, p);
+    finish(out, c);
+}
+
+/* sm_121a OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X (block-scaled FP4 MMA).
+ * Fields measured from nvcc 13.0 sm_121a: opcode 0x47f, rd/ra/rb/rc as IMMA,
+ * sfa at [40:48], sfb at [52:60], uniform scale-id descriptor 7 (=URZ) at
+ * [60:64], fixed format word 0x3e at [72:80] and UE4M3 4X select at bit 82. */
+void nv_omma(uint32_t out[4], uint8_t rd, uint8_t ra, uint8_t rb,
+             uint8_t sfa, uint8_t sfb, nv_ctrl c) {
+    memset(out, 0, 16);
+    nv_set_field(out, 0, 12, 0x47f);
+    nv_set_field(out, 16, 24, rd);
+    nv_set_field(out, 24, 32, ra);
+    nv_set_field(out, 32, 40, rb);
+    nv_set_field(out, 40, 48, sfa);
+    nv_set_field(out, 52, 60, sfb);
+    nv_set_field(out, 60, 64, 7);
+    nv_set_field(out, 64, 72, NV_RZ);
+    nv_set_field(out, 72, 80, 0x3e);
+    nv_set_field(out, 82, 83, 1);
     finish(out, c);
 }
 
@@ -574,8 +618,33 @@ void nv_stg(uint32_t out[4], nv_src addr, int addr64, nv_src uaddr, nv_src data,
 }
 
 void nv_atomg(uint32_t out[4], uint8_t dst, nv_src addr, int addr64,
-              nv_src data, int32_t offset, uint32_t subop, nv_ctrl c) {
+              nv_src data, nv_src uaddr, int32_t offset, uint32_t subop,
+              int blackwell, nv_ctrl c) {
     memset(out, 0, 16);
+    if (blackwell) {
+        /* sm_121: ATOMG uses the descriptor form (UR base at [64:70], form
+         * bit91) like LDG/STG; fields verified against nvcc sm_121a. */
+        nv_set_field(out, 0, 12, 0x9a8);
+        set_dst(out, dst);
+        uint8_t ar = (addr.kind == NV_SRC_ZERO) ? NV_RZ : addr.reg;
+        nv_set_field(out, 24, 32, ar);
+        uint8_t dr = (data.kind == NV_SRC_ZERO) ? NV_RZ : data.reg;
+        nv_set_field(out, 32, 40, dr);
+        nv_set_field(out, 40, 63, (uint32_t)offset);
+        nv_set_field(out, 63, 64, 1);
+        uint8_t ur = (uaddr.kind == NV_SRC_ZERO || uaddr.kind == NV_SRC_NONE)
+                     ? NV_URZ : uaddr.reg;
+        nv_set_field(out, 64, 70, ur);
+        nv_set_field(out, 72, 73, 1);
+        nv_set_field(out, 73, 77, 8);
+        nv_set_field(out, 77, 81, 7);  /* STRONG.GPU */
+        set_pred_dst(out, 81, NV_PT);
+        nv_set_field(out, 84, 87, 1);  /* cop = EN */
+        nv_set_field(out, 87, 91, subop);
+        nv_set_field(out, 91, 92, 1);
+        finish(out, c);
+        return;
+    }
     /* sm_87 spec: opcode 0b1110101000 in bits[0:12] (bit 91 is the opcode's
      * high bit, NOT an addr64 flag -- .E at bit 72 already widens Ra to 64).
      * sz lives at [73:77] (U32=0); mem at [77:81] = TABLES_mem_0(STRONG=2,
@@ -612,9 +681,9 @@ void nv_lds(uint32_t out[4], uint8_t dst, nv_src addr, int32_t offset,
     nv_set_field(out, 78, 79, 0);
     nv_set_field(out, 87, 88, 0);
     nv_set_field(out, 40, 64, (uint32_t)offset);
-    /* shared offset form (nvcc LDS [R+imm]): no uniform base, bit91=0.
-     * The uniform-base form (URZ + bit91=1) makes the hardware treat the
-     * register as a 64-bit generic address -> OOR_ADDR on a shared offset. */
+    /* Plain shared offset form (nvcc LDS [R+imm]): no uniform base, bit91=0.
+     * On Blackwell the backend folds the shared-window base (UR6) into the
+     * address register with LEA instead of using the [R+UR] form. */
     nv_set_field(out, 91, 92, 0);
     finish(out, c);
 }
@@ -622,8 +691,8 @@ void nv_lds(uint32_t out[4], uint8_t dst, nv_src addr, int32_t offset,
 void nv_sts(uint32_t out[4], nv_src addr, nv_src data, int32_t offset,
             enum nvmt mt, nv_ctrl c) {
     memset(out, 0, 16);
-    /* 0x388 = shared immediate-offset form (nvcc STS [R+imm]); 0x988 is the
-     * uniform-base/generic form which faults OOR_ADDR on a shared offset. */
+    /* nvcc on sm_121a uses the same 0x388 shared immediate-offset form as
+     * sm_87 with the shared base already added into the address register. */
     nv_set_field(out, 0, 12, 0x388);
     uint8_t ar = (addr.kind == NV_SRC_ZERO) ? NV_RZ : addr.reg;
     nv_set_field(out, 24, 32, ar);
@@ -704,6 +773,20 @@ void nv_ldc(uint32_t out[4], uint8_t dst, nv_src offset, uint8_t cbuf,
 void nv_uldc(uint32_t out[4], uint8_t udst, uint8_t cbuf, uint32_t cb_off,
              enum nvmt mt, int dst64, nv_ctrl c) {
     memset(out, 0, 16);
+    if (g_sm >= 100) {
+        /* Blackwell LDCU URd, c[b][off]: opcode 0x7ac, cb offset at [37:54],
+         * uniform-form bit 91 set (measured from nvcc 13.5 sm_121a). */
+        nv_set_field(out, 0, 12, 0x7ac);
+        nv_set_field(out, 16, 22, udst);
+        nv_set_field(out, 24, 32, NV_RZ);
+        nv_set_field(out, 37, 54, cb_off);
+        nv_set_field(out, 54, 59, cbuf);
+        nv_set_field(out, 73, 76, mt);
+        nv_set_field(out, 91, 92, 1);
+        (void)dst64;
+        finish(out, c);
+        return;
+    }
     nv_set_field(out, 0, 12, 0xab9);
     nv_set_field(out, 91, 92, 0);
     nv_set_field(out, 16, 22, udst);
@@ -743,7 +826,16 @@ void nv_bra(uint32_t out[4], int32_t rel_dwords, nv_pred cond, nv_ctrl c) {
     nv_set_field(out, 0, 12, 0x947);
     nv_set_field(out, 32, 33, 0);
     set_pred_src(out, 87, 90, cond);
-    nv_set_field(out, 34, 82, (uint64_t)(int64_t)rel_dwords);
+    if (g_sm >= 100) {
+        /* Blackwell splits the BRA target: low 8 bits live at [16:24] and
+         * the signed upper bits at [34:82] (measured from nvcc 13.5
+         * sm_121a output). */
+        int64_t v = (int64_t)rel_dwords;
+        nv_set_field(out, 16, 24, (uint64_t)v & 0xffu);
+        nv_set_field(out, 34, 82, (uint64_t)(v >> 8));
+    } else {
+        nv_set_field(out, 34, 82, (uint64_t)(int64_t)rel_dwords);
+    }
     finish(out, c);
 }
 
@@ -759,6 +851,11 @@ void nv_exit(uint32_t out[4], nv_ctrl c) {
 
 void nv_nop(uint32_t out[4], nv_ctrl c) {
     memset(out, 0, 16);
+    /* Blackwell's NOP opex table only defines the combined stall/yield field
+     * for values 0..27; a yield with stall >= 12 decodes as an illegal
+     * extended opcode.  Drop the yield hint for long stalls. */
+    if (g_sm >= 100 && c.delay >= 12)
+        c.yld = 0;
     nv_set_field(out, 0, 12, 0x918);
     finish(out, c);
 }
@@ -838,6 +935,7 @@ void nv_bsync(uint32_t out[4], uint8_t bar, nv_pred cond, nv_ctrl c) {
     memset(out, 0, 16);
     nv_set_field(out, 0, 12, 0x941);
     nv_set_field(out, 16, 20, bar);
+    if (g_sm >= 100) nv_set_field(out, 73, 74, 1); /* RECONVERGENT */
     set_pred_src(out, 87, 90, cond);
     finish(out, c);
 }
@@ -857,6 +955,7 @@ void nv_bssy(uint32_t out[4], uint8_t bar, int32_t rel_dwords, nv_pred cond,
     memset(out, 0, 16);
     nv_set_field(out, 0, 12, 0x945);
     nv_set_field(out, 16, 20, bar);
+    if (g_sm >= 100) nv_set_field(out, 73, 74, 1); /* RECONVERGENT */
     nv_set_field(out, 34, 64, (uint64_t)(int64_t)rel_dwords);
     set_pred_src(out, 87, 90, cond);
     finish(out, c);
@@ -864,6 +963,15 @@ void nv_bssy(uint32_t out[4], uint8_t bar, int32_t rel_dwords, nv_pred cond,
 
 void nv_warpsync(uint32_t out[4], uint32_t mask, nv_ctrl c) {
     memset(out, 0, 16);
+    if (g_sm >= 100 && mask == 0xffffffffu) {
+        /* nvcc sm_121a spells full-warpsync as opcode 0x948 with the mask
+         * operand fields left zero; keep the exact Blackwell encoding. */
+        set_pred_src(out, 87, 90, nv_pt());
+        nv_set_ctrl(out, c);
+        nv_set_guard(out, nv_pt());
+        nv_set_field(out, 0, 12, 0x948);
+        return;
+    }
     encode_alu(out, 0x148, NV_RZ, nv_none(), nv_imm(mask), nv_none(), 1, 0);
     set_pred_src(out, 87, 90, nv_pt());
     finish(out, c);
@@ -878,6 +986,30 @@ void nv_s2r(uint32_t out[4], uint8_t dst, uint8_t idx, nv_ctrl c) {
     finish(out, c);
 }
 
+void nv_s2ur(uint32_t out[4], uint8_t udst, uint8_t idx, nv_ctrl c) {
+    memset(out, 0, 16);
+    nv_set_field(out, 0, 12, 0x9c3);
+    nv_set_field(out, 16, 22, udst);
+    nv_set_field(out, 72, 80, idx);
+    finish(out, c);
+}
+
+void nv_ulea(uint32_t out[4], uint8_t udst, uint8_t a, uint8_t b,
+             unsigned shift, nv_ctrl c) {
+    memset(out, 0, 16);
+    /* sm_121a ULEA URd, URa, URb, shift: opcode 0x291, fields measured from
+     * nvcc 13.5 sm_121a output (dst [16:22], src0 [24:30], src1 [32:38],
+     * shift [75:80], imm/pred tail in w2). */
+    nv_set_field(out, 0, 12, 0x291);
+    nv_set_field(out, 16, 22, udst);
+    nv_set_field(out, 24, 30, a);
+    nv_set_field(out, 32, 38, b);
+    nv_set_field(out, 64, 72, 0xff);
+    nv_set_field(out, 75, 80, shift);
+    out[2] |= 0x0f8e0000u;
+    finish(out, c);
+}
+
 void nv_cs2r(uint32_t out[4], uint8_t dst, uint8_t idx, int dst64, nv_ctrl c) {
     memset(out, 0, 16);
     nv_set_field(out, 0, 12, 0x805);
@@ -889,7 +1021,7 @@ void nv_cs2r(uint32_t out[4], uint8_t dst, uint8_t idx, int dst64, nv_ctrl c) {
 
 void nv_r2ur(uint32_t out[4], uint8_t udst, nv_src src, nv_ctrl c) {
     memset(out, 0, 16);
-    nv_set_field(out, 0, 12, 0x3c2);   /* sm<100 (0x2ca is sm>=100) */
+    nv_set_field(out, 0, 12, g_sm >= 100 ? 0x2ca : 0x3c2);
     nv_set_field(out, 16, 22, udst);
     uint8_t r = (src.kind == NV_SRC_ZERO) ? NV_RZ : src.reg;
     nv_set_field(out, 24, 32, r);
@@ -939,6 +1071,24 @@ static void s2sets(const uint32_t w[4], uint64_t rd[4], uint64_t wr[4],
     unsigned op = s2f(w, 0, 9);
     for (int t = 0; t < 4; t++) rd[t] = wr[t] = 0;
     *rdp = *wrp = 0;
+    if (s2f(w, 0, 12) == 0x47f) {          /* OMMA: 4-reg D/A/C, 2-reg B, scales */
+        unsigned dst = s2f(w, 16, 24);
+        if (dst != 255)
+            for (unsigned e = 0; e < 4 && dst + e < 255; e++)
+                wr[(dst + e) >> 6] |= 1ull << ((dst + e) & 63);
+        unsigned slots[4] = { 24, 32, 64, 40 };
+        unsigned cnt[4] = { 4, 2, 4, 1 };
+        for (int t = 0; t < 4; t++) {
+            unsigned r = s2f(w, slots[t], slots[t] + 8);
+            if (r == 255) continue;
+            if (r >= dst && r < dst + 4) continue;
+            for (unsigned e = 0; e < cnt[t] && r + e < 255; e++)
+                rd[(r + e) >> 6] |= 1ull << ((r + e) & 63);
+        }
+        unsigned r = s2f(w, 52, 60);
+        if (r != 255) rd[r >> 6] |= 1ull << (r & 63);
+        return;
+    }
     unsigned dst = s2f(w, 16, 24);
     if (dst != 255) {
         unsigned n = 1;
@@ -980,7 +1130,7 @@ static void s2sets(const uint32_t w[4], uint64_t rd[4], uint64_t wr[4],
 }
 /* Minimum issue spacing. Also keeps the slot-counted LSU and predicate
  * spacing guards meaningful in cycles once stalls are demand-driven. */
-#define S2_FLOOR ((int)nv_hw_ga10b()->timing.issue_cycles)
+#define S2_FLOOR ((int)sass_hw()->timing.issue_cycles)
 enum { S2_DEFAULT, S2_U4, S2_U8 };
 
 /* Replay the emitter's scoreboard protocol, then set each stall to what the
@@ -993,7 +1143,7 @@ static unsigned s2retime(uint32_t w[NV_GA10B_SCHEDULE_RUN_SLOTS][4], const int c
                          const unsigned rdp[NV_GA10B_SCHEDULE_RUN_SLOTS], const unsigned wrp[NV_GA10B_SCHEDULE_RUN_SLOTS],
                          unsigned entry_wait, int grouped, int* valid) {
     *valid = 1;
-    const struct nv_hw_profile *hw = nv_hw_ga10b();
+    const struct nv_hw_profile *hw = sass_hw();
     int rdy[256], prdy[8];
     for (int t = 0; t < 256; t++) rdy[t] = -64;
     for (int t = 0; t < 8; t++) prdy[t] = -64;
@@ -1247,7 +1397,7 @@ static void prefetch_quant_vectors(nv_asm* a, const unsigned char* pinned) {
 /* Delay assignment does not reorder, so only real control flow bounds a
  * straight line -- not SHFL/IMMA/BAR, which bound the movable runs. */
 void nv_retime_straight(nv_asm* a) {
-    const struct nv_hw_profile *hw = nv_hw_ga10b();
+    const struct nv_hw_profile *hw = sass_hw();
     int has_imma = 0;
     unsigned char pinned[NV_ASM_MAX_INSTR];
     memset(pinned, 0, a->n);
@@ -1447,7 +1597,7 @@ static int order_fragment_pairs(const nv_asm* a, const unsigned char* pinned, un
 }
 
 void nv_schedule_runs(nv_asm* a) {
-    const struct nv_hw_profile *hw = nv_hw_ga10b();
+    const struct nv_hw_profile *hw = sass_hw();
     const unsigned run = hw->policy.run_slots;
     unsigned char pinned[NV_ASM_MAX_INSTR];
     memset(pinned, 0, a->n);
@@ -1671,7 +1821,7 @@ static int op_reads_regs(const uint32_t* w, unsigned d, unsigned n) {
  * the emitter's five delay-15 NOPs cover 82 cycles, but moving ALU work into
  * the shadow and collapsing the old stalls must not bring a D consumer below
  * this floor. */
-#define IMMA_D_MIN_LAT (nv_hw_ga10b()->timing.imma_cycles)
+#define IMMA_D_MIN_LAT (sass_hw()->timing.imma_cycles)
 
 static unsigned fill_load_slots(nv_asm* a, const uint8_t* blocked);
 
@@ -1756,7 +1906,7 @@ unsigned nv_fill_imma_slots(nv_asm* a) {
             if (j == 0) break;
             j--;
             elapsed += (unsigned)nv_get_field(a->w[j], 105, 109);
-            if (elapsed >= nv_hw_ga10b()->timing.imma_cycles) break;
+            if (elapsed >= sass_hw()->timing.imma_cycles) break;
         }
         if (!valid) continue;
         unsigned count = 0;
@@ -1972,8 +2122,13 @@ int nv_asm_finish(nv_asm* a) {
         int ip = (int)(a->patch[i].instr * 4);
         int target = a->label_at[label];
         int64_t rel = (int64_t)target - ip - 4;
-        nv_set_field(a->w[a->patch[i].instr], a->patch[i].lo, a->patch[i].hi,
-                     (uint64_t)rel);
+        if (g_sm >= 100 && a->patch[i].lo == 34 && a->patch[i].hi == 82) {
+            nv_set_field(a->w[a->patch[i].instr], 16, 24, (uint64_t)rel & 0xffu);
+            nv_set_field(a->w[a->patch[i].instr], 34, 82, (uint64_t)(rel >> 8));
+        } else {
+            nv_set_field(a->w[a->patch[i].instr], a->patch[i].lo, a->patch[i].hi,
+                         (uint64_t)rel);
+        }
     }
     return 0;
 }

@@ -43,6 +43,11 @@ uint16_t bsp_eth_irq_devid(void);
 uint32_t bsp_eth_irq_ack(void);
 void     bsp_eth_irq_enable(int enable);
 
+/* Link-up generation for NETDEV_LINK_QUERY: 0 until the link first comes up,
+ * then incremented on every down->up transition (0 for backends without link
+ * detection). */
+uint32_t bsp_eth_link_gen(void);
+
 /* RTL8125/8168 (r8169-family) backend, selected by bsp_eth_init when no
  * rtl8139 is present.  Untested on hardware; PHY firmware may be needed. */
 int  r8125_init(void);
@@ -55,6 +60,7 @@ int  r8125_write(const void *buf, uint32_t size);
 uint16_t r8125_irq_devid(void);
 uint32_t r8125_irq_ack(void);
 void     r8125_irq_enable(int enable);
+uint32_t r8125_link_gen(void);
 
 /* Aquantia AQC113 (atlantic) 10G backend, selected by bsp_eth_init when no
  * rtl8139/RTL8125 is present.  Untested on hardware (no QEMU model). */

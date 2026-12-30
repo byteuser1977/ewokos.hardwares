@@ -324,7 +324,7 @@ static int rtsx_find(uint64_t *bar) {
                 if (ven == 0xFFFF) { if (fn == 0) break; continue; }
                 if (ven != 0x10EC) continue;
                 if (dev_id != 0x525A && dev_id != 0x5249 && dev_id != 0x5250 &&
-                    dev_id != 0x524A)
+                    dev_id != 0x524A && dev_id != 0x5264)
                     continue;
                 pci_cfg_write16(bus, dev, fn, 0x04,
                         pci_cfg_read32(bus, dev, fn, 0x04) | 0x0006);
@@ -333,7 +333,7 @@ static int rtsx_find(uint64_t *bar) {
                  * RTS525A has BAR0 unassigned and BAR1 @0xd5200000, so
                  * decoding BAR0 and taking BAR1 as its high half yields a
                  * bogus 64-bit base. */
-                off = (dev_id == 0x525A) ? 0x14 : 0x10;
+                off = (dev_id == 0x525A || dev_id == 0x5264) ? 0x14 : 0x10;
                 lo = pci_cfg_read32_stable((uint8_t)bus, (uint8_t)dev,
                         (uint8_t)fn, off);
                 if (lo & 1) continue;

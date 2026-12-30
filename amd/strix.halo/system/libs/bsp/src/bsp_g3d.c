@@ -386,34 +386,15 @@ static int32_t draw_geom(const g3d_prog_t* p,
 	uint32_t ntris = nverts / 3u;
 	uint32_t rgx, rgy = 1u;
 	if(p->geom_tpw == 32u) {
-		/* 32x32-pixel screen-tile raster: one workgroup per tile.  The
-		 * client passes the scissor rectangle in ext->dispatch_*; launch
-		 * only the 32-pixel-aligned tile rows/cols that cover it. */
-		int32_t dx = 0, dy = 0, dw = w, dh = h;
-		if(ext != NULL && ext->dispatch_w > 0 && ext->dispatch_h > 0) {
-			dx = ext->dispatch_x; dy = ext->dispatch_y;
-			dw = ext->dispatch_w; dh = ext->dispatch_h;
-			if(dx < 0) { dw += dx; dx = 0; }
-			if(dy < 0) { dh += dy; dy = 0; }
-			if(dx + dw > w) dw = w - dx;
-			if(dy + dh > h) dh = h - dy;
-		}
-		if(dw <= 0 || dh <= 0) {
-			dx = 0; dy = 0; dw = w; dh = h;
-		}
-		uint32_t gx0 = (uint32_t)dx / 32u;
-		uint32_t gx1 = ((uint32_t)(dx + dw) + 31u) / 32u;
-		uint32_t gy0 = (uint32_t)dy / 32u;
-		uint32_t gy1 = ((uint32_t)(dy + dh) + 31u) / 32u;
-		rgx = gx1 > gx0 ? gx1 - gx0 : 1u;
-		rgy = gy1 > gy0 ? gy1 - gy0 : 1u;
-	} else if(p->geom_tpw == 256u) {
-		rgx = (ntris + 255u) / 256u;
+		/* 32x32-pixel tile raster kernel: one workgroup per screen tile,
+		 * walking the whole triangle list inside each tile. */
+		rgx = ((uint32_t)w + 31u) / 32u;
+		rgy = ((uint32_t)h + 31u) / 32u;
 	} else {
-		rgx = ntris;
+		rgx = (p->geom_tpw == 256u) ? ((ntris + 255u) / 256u) : ntris;
 	}
-
 	(void)clear_rgba;
+	(void)ext;
 	bsp_amdgpu_gpu_launch_t ops[2];
 	memset(ops, 0, sizeof(ops));
 	ops[0].code = p->xform_code;
@@ -438,7 +419,7 @@ static int32_t draw_geom(const g3d_prog_t* p,
 	ops[1].karg = &Kr;
 	ops[1].karg_bytes = sizeof(Kr);
 	int32_t rc = 0;
-	if(first_frame && ext != NULL && (ext->color_mask & G2D_PGL_EXT_MASK_FILL_FB) != 0u) {
+	if(first_frame) {
 		uint32_t c = clear_rgba;
 		uint32_t px = (c & 0xFF000000u) | ((c & 0x000000FFu) << 16) |
 				(c & 0x0000FF00u) | ((c & 0x00FF0000u) >> 16);
@@ -446,18 +427,20 @@ static int32_t draw_geom(const g3d_prog_t* p,
 	}
 	if(rc == 0 && first_frame && z_phy != 0 && z_bytes >= 4u)
 		rc = bsp_amdgpu_gpu_fill_phys((uint64_t)z_phy, (uint32_t)z_bytes, 0xFFFFFFFFu);
-	if(rc == 0)
+	if(rc == 0) {
 		rc = bsp_amdgpu_gpu_launch_lsize(ops[0].code, ops[0].code_words,
 				ops[0].rsrc1, ops[0].rsrc2, ops[0].rsrc3,
 				ops[0].local_x, ops[0].local_y, ops[0].local_z,
 				ops[0].groups_x, ops[0].groups_y, ops[0].groups_z,
 				ops[0].karg, ops[0].karg_bytes);
-	if(rc == 0)
+	}
+	if(rc == 0) {
 		rc = bsp_amdgpu_gpu_launch_lsize(ops[1].code, ops[1].code_words,
 				ops[1].rsrc1, ops[1].rsrc2, ops[1].rsrc3,
 				ops[1].local_x, ops[1].local_y, ops[1].local_z,
 				ops[1].groups_x, ops[1].groups_y, ops[1].groups_z,
 				ops[1].karg, ops[1].karg_bytes);
+	}
 	ret = rc_to_g2d(rc);
 out:
 	for(uint32_t i = 0; i < 4u; i++)

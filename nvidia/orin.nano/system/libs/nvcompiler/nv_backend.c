@@ -30,6 +30,18 @@
 #include "nv_sass.h"
 #include "nv_backend.h"
 
+static int g_arch = 87;
+static const struct nv_hw_profile *g_hw = NULL;
+static const struct nv_hw_profile *be_hw(void) {
+    if (!g_hw) { nv_sass_set_arch(g_arch); g_hw = (g_arch >= 100) ? nv_hw_gb10() : nv_hw_ga10b(); }
+    return g_hw;
+}
+void nv_be_set_arch(int sm) {
+    g_arch = sm;
+    g_hw = (sm >= 100) ? nv_hw_gb10() : nv_hw_ga10b();
+    nv_sass_set_arch(sm);
+}
+
 /* ---- compiler options for sm_87 ----------------------------------------- */
 static struct nir_shader_compiler_options s_options = {
     .lower_fpow = false,
@@ -72,7 +84,9 @@ const struct nir_shader_compiler_options *nv_be_nir_options(void) {
  * c[0x0][0x118] (zero at launch), exactly as nvcc emits it: GA10B faults with
  * INVALID_ADDR_SPACE when a buffer address is placed there instead. */
 #define NV_GLOBAL_UR       4
-#define NV_CB0_GLOBAL_BASE 0x118
+#define NV_CB0_GLOBAL_BASE (g_arch >= 100 ? 0x358u : 0x118u)
+#define NV_CB0_GRID_DIM    (g_arch >= 100 ? 0x370u : 0x0cu)
+#define NV_CB0_BLOCK_DIM   (g_arch >= 100 ? 0x360u : 0x00u)
 
 typedef struct {
     uint8_t is_const;
@@ -179,6 +193,7 @@ typedef struct {
     unsigned cc_slot[8];      /* prologue instruction to patch with the MOV */
     uint32_t cc_hot[32];      /* constants worth a register: >=3 uses */
     int ncc_hot;
+    uint32_t shared_bytes;    /* logical shared memory for this shader */
 } nv_ctx;
 
 static void pred_clobber(nv_ctx* c, int p);
@@ -215,14 +230,14 @@ static nv_ctrl ct_make(int has_dst, int has_src, int delay) {
     k.delay = (uint8_t)delay;
     return k;
 }
-static nv_ctrl ct_alu(void)   { return ct_make(1, 1, nv_hw_ga10b()->timing.alu_cycles); }
+static nv_ctrl ct_alu(void)   { return ct_make(1, 1, be_hw()->timing.alu_cycles); }
 /* MUFU (EX2/LG2/RCP/RSQ/SQRT/SIN/COS) is a variable-latency unit like memory:
  * a fixed ALU delay lets the consumer read the destination before the result
  * lands, which silently yields the register's previous occupant. */
 static nv_ctrl ct_mio(void) {
     nv_ctrl k = nv_ctrl_none();
     k.wt_mask = g_mem_pending ? 0x20 : 0;
-    k.wr_bar = 5; k.rd_bar = 5; k.delay = nv_hw_ga10b()->timing.alu_cycles;
+    k.wr_bar = 5; k.rd_bar = 5; k.delay = be_hw()->timing.alu_cycles;
     g_mem_pending = 1;
     return k;
 }
@@ -232,16 +247,16 @@ static nv_ctrl ct_shfl(unsigned slot) {
     k.wt_mask = slot ? 0 : 0x20;
     k.wr_bar = 5 - slot;
     k.rd_bar = slot ? 0 : 5;
-    k.delay = nv_hw_ga10b()->timing.shuffle_issue_cycles; k.yld = 1;
+    k.delay = be_hw()->timing.shuffle_issue_cycles; k.yld = 1;
     g_mem_pending = 1;
     return k;
 }
-static nv_ctrl ct_pred(void)  { return ct_make(1, 1, nv_hw_ga10b()->timing.predicate_cycles); }
-static nv_ctrl ct_nosrc(void) { return ct_make(1, 0, nv_hw_ga10b()->timing.alu_cycles); }
+static nv_ctrl ct_pred(void)  { return ct_make(1, 1, be_hw()->timing.predicate_cycles); }
+static nv_ctrl ct_nosrc(void) { return ct_make(1, 0, be_hw()->timing.alu_cycles); }
 static nv_ctrl ct_store(void) {
     nv_ctrl k = nv_ctrl_none();
     k.wt_mask = 0x20;
-    k.rd_bar = 5; k.delay = nv_hw_ga10b()->timing.store_issue_cycles;
+    k.rd_bar = 5; k.delay = be_hw()->timing.store_issue_cycles;
     g_mem_pending = 1;
     return k;
 }
@@ -255,14 +270,24 @@ static nv_ctrl ct_mem(void) {
      * address first; wr_bar (data, slow) and rd_bar (address read, fast) must
      * not share a counter. */
     k.wt_mask = 0;
-    k.wr_bar = 5; k.rd_bar = 0; k.delay = nv_hw_ga10b()->timing.alu_cycles;
+    k.wr_bar = 5; k.rd_bar = 0; k.delay = be_hw()->timing.alu_cycles;
+    g_mem_pending = 1;
+    return k;
+}
+/* LDCU (uniform constant load) rejects a read-barrier index on Blackwell;
+ * keep rd_bar = 7 (none) and only signal the write barrier. */
+static nv_ctrl ct_ldcu(void) {
+    nv_ctrl k = nv_ctrl_none();
+    k.wt_mask = g_mem_pending ? 0x20 : 0;
+    g_mem_pending = 0;
+    k.wr_bar = 5; k.delay = be_hw()->timing.alu_cycles;
     g_mem_pending = 1;
     return k;
 }
 static nv_ctrl ct_branch(void) {
     nv_ctrl k = nv_ctrl_none();
     k.wt_mask = 0x20;
-    k.delay = nv_hw_ga10b()->timing.branch_issue_cycles; k.yld = 1;
+    k.delay = be_hw()->timing.branch_issue_cycles; k.yld = 1;
     return k;
 }
 static nv_ctrl ct_sync(int delay) {
@@ -278,10 +303,25 @@ static void emit(nv_ctx* c, const uint32_t w[4]) {
     nv_asm_emit(c->out, w);
 }
 
+static void emit_imma_u4_emul(nv_ctx* c, int base, int dw, int aw, int bw,
+                              int cw, int c_is_zero);
+
 static void e_mov(nv_ctx* c, int dst, nv_src s) {
     uint32_t w[4];
     nv_mov(w, (uint8_t)dst, s, ct_alu());
     emit(c, w);
+}
+
+/* Load one 32-bit cb0 word into a GPR: Blackwell has no ALU cb0 operand, so
+ * emit LDC there (the sm_87 MOV c[0][...] form is illegal on sm_121). */
+static void e_cb_mov(nv_ctx* c, int dst, uint32_t off) {
+    if (g_arch >= 100) {
+        uint32_t w[4];
+        nv_ldc(w, (uint8_t)dst, nv_zero(), 0, off, NV_MT_B32, ct_mem());
+        emit(c, w);
+    } else {
+        e_mov(c, dst, nv_cb(0, off));
+    }
 }
 
 /* GPRs a def occupies: an fp64 scalar is a pair, not one component */
@@ -1349,6 +1389,19 @@ static nv_src shared_addr(nv_ctx* c, nir_def* a, int32_t* base) {
     return s_reg(c, get_opnd(c, a, 0));
 }
 
+/* Blackwell shared-window base in UR6 (0x400 + CTA offset); nvcc folds it
+ * into the GPR address with LEA and uses the plain LDS/STS form. */
+static nv_src shared_addr_sm100(nv_ctx* c, nv_src addr) {
+    if (g_arch < 100)
+        return addr;
+    int t = tmp_reg(c);
+    uint32_t w[4];
+    nv_src a = (addr.kind == NV_SRC_ZERO) ? nv_zero() : addr;
+    nv_lea(w, (uint8_t)t, a, nv_ugpr(6), 0, ct_alu());
+    emit(c, w);
+    return nv_gpr((uint8_t)t);
+}
+
 static int ssbo_addr_pair_at(nv_ctx* c, int block, opnd off, int r) {
     uint32_t w[4];
     uint32_t base = NV_SSBO_BASE_OFF + (uint32_t)block * 8;
@@ -1359,9 +1412,19 @@ static int ssbo_addr_pair_at(nv_ctx* c, int block, opnd off, int r) {
         o = nv_gpr(0);
         c->ntmp = 1;
     }
-    /* IMAD.WIDE already consumes both halves of the aligned CB0 base. */
-    nv_imad_wide(w, (uint8_t)r, o, nv_gpr(NV_ONE_REG), nv_cb(0, base), 0, ct_alu());
-    emit(c, w);
+    if (g_arch >= 100) {
+        /* LDC.64 base into the free scratch pair R2:R3, then IMAD.WIDE with
+         * a register addend (Blackwell rejects cb0 ALU operands). */
+        uint32_t lw[4];
+        nv_ldc(lw, 2, nv_zero(), 0, base, NV_MT_B64, ct_mem());
+        emit(c, lw);
+        nv_imad_wide(w, (uint8_t)r, o, nv_gpr(NV_ONE_REG), nv_gpr(2), 0, ct_alu());
+        emit(c, w);
+    } else {
+        /* IMAD.WIDE already consumes both halves of the aligned CB0 base. */
+        nv_imad_wide(w, (uint8_t)r, o, nv_gpr(NV_ONE_REG), nv_cb(0, base), 0, ct_alu());
+        emit(c, w);
+    }
     return r;
 }
 
@@ -1455,7 +1518,7 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
         return;
     case nir_intrinsic_load_num_workgroups:
         for (unsigned i = 0; i < ncomp; i++)
-            e_mov(c, dr + (int)i, nv_cb(0, 0x0c + 4 * i));
+            e_cb_mov(c, dr + (int)i, NV_CB0_GRID_DIM + 4 * i);
         return;
     case nir_intrinsic_load_workgroup_size:
         /* Runtime CTA shape: the launcher writes the requested block into
@@ -1463,7 +1526,7 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
          * compiled with info.workgroup_size_variable set; otherwise
          * nir_lower_compute_system_values folds it to a constant first. */
         for (unsigned i = 0; i < nreg_of(c, &intr->def); i++)
-            e_mov(c, dr + (int)i, nv_cb(0, 0x00 + 4 * i));
+            e_cb_mov(c, dr + (int)i, NV_CB0_BLOCK_DIM + 4 * i);
         return;
     case nir_intrinsic_load_uniform: {
         uint32_t ioff;
@@ -1482,7 +1545,7 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
             return;
         }
         for (unsigned i = 0; i < ncomp; i++)
-            e_mov(c, dr + (int)i, nv_cb(0, NV_UNIFORM_BASE_OFF + off + 4 * i));
+            e_cb_mov(c, dr + (int)i, NV_UNIFORM_BASE_OFF + off + 4 * i);
         return;
     }
     case nir_intrinsic_load_ssbo_address: {
@@ -1493,8 +1556,8 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
             return;
         }
         unsigned base = NV_SSBO_BASE_OFF + 8 * ssbo_block(c, intr->src[0]);
-        e_mov(c, dr, nv_cb(0, base));
-        e_mov(c, dr + 1, nv_cb(0, base + 4));
+        e_cb_mov(c, dr, base);
+        e_cb_mov(c, dr + 1, base + 4);
         return;
     }
     case nir_intrinsic_load_global_offset:
@@ -1563,7 +1626,8 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
         if (ncomp == 4 && am >= 16) {
             nv_ldg(w, (uint8_t)dr, nv_gpr((uint8_t)ap), 1,
                    nv_ugpr64((uint8_t)ur), imm0, NV_MT_B128,
-                   NV_ORD_WEAK, NV_EV_NORMAL, 0, ct_mem());
+                   (flags & ACCESS_VOLATILE) ? NV_ORD_GPU : NV_ORD_WEAK,
+                   NV_EV_NORMAL, 0, ct_mem());
             emit(c, w);
             if (overlap) overlap_word_loads(c->out, batch, start, bd, ap, imm0, 4);
             return;
@@ -1573,14 +1637,16 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
             if (intr->instr.pass_flags == NV_PREFETCH_PAIR) ctrl.wr_bar = 4;
             nv_ldg(w, (uint8_t)dr, nv_gpr((uint8_t)ap), 1,
                    nv_ugpr64((uint8_t)ur), imm0, NV_MT_B64,
-                   NV_ORD_WEAK, NV_EV_NORMAL, 0, ctrl);
+                   (flags & ACCESS_VOLATILE) ? NV_ORD_GPU : NV_ORD_WEAK,
+                   NV_EV_NORMAL, 0, ctrl);
             emit(c, w);
             return;
         }
         for (unsigned i = 0; i < ncomp; i++) {
             nv_ldg(w, (uint8_t)(dr + (int)i), nv_gpr((uint8_t)ap), 1,
                    nv_ugpr64((uint8_t)ur), imm0 + (int32_t)(4 * i), mt,
-                   NV_ORD_WEAK, NV_EV_NORMAL, 0, ct_mem());
+                   (flags & ACCESS_VOLATILE) ? NV_ORD_GPU : NV_ORD_WEAK,
+                   NV_EV_NORMAL, 0, ct_mem());
             emit(c, w);
         }
         if (overlap && ncomp == 1 && mt == NV_MT_B32)
@@ -1590,6 +1656,7 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
     case nir_intrinsic_store_ssbo: {
         nir_def* val = intr->src[0].ssa;
         unsigned mask = nir_intrinsic_write_mask(intr);
+        unsigned sflags = nir_intrinsic_access(intr);
         int ur = NV_GLOBAL_UR;
         unsigned stripe = intr->instr.pass_flags;
         bool reuse = stripe && c->store_guard < 0 && stripe_address_live(c->out, stripe);
@@ -1605,8 +1672,9 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
                 data = nv_gpr(2);
             }
             nv_stg(w, nv_gpr((uint8_t)ap), 1, nv_ugpr64((uint8_t)ur), data,
-                   stripe_offset(stripe) + (int32_t)(4 * i), NV_MT_B32, NV_ORD_WEAK, NV_EV_NORMAL,
-                   ct_store());
+                   stripe_offset(stripe) + (int32_t)(4 * i), NV_MT_B32,
+                   (sflags & ACCESS_VOLATILE) ? NV_ORD_GPU : NV_ORD_WEAK,
+                   NV_EV_NORMAL, ct_store());
             if (c->store_guard >= 0)
                 nv_set_guard(w, nv_p((uint8_t)c->store_guard));
             emit(c, w);
@@ -1656,8 +1724,9 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
         /* An atomic is a memory write: it needs the store scoreboard so the
          * result is ordered before kernel exit and the host readback, not the
          * ALU control a plain arithmetic op would use. */
-        nv_atomg(w, (uint8_t)dr, nv_gpr((uint8_t)ap), 1, data, 0, subop,
-                 ct_store());
+        nv_atomg(w, (uint8_t)dr, nv_gpr((uint8_t)ap), 1, data,
+                 nv_ugpr64((uint8_t)NV_GLOBAL_UR), 0, subop,
+                 g_arch >= 100, ct_ldcu());
         emit(c, w);
         return;
     }
@@ -1692,16 +1761,26 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
                  nir_intrinsic_execution_scope(intr));
             return;
         }
+        /* Blackwell needs the warp explicitly reconverged after divergent
+         * control flow before DEFER_BLOCKING BAR.SYNC; nvcc emits
+         * WARPSYNC.ALL here too. */
+        if (g_arch >= 100) {
+            nv_warpsync(w, 0xffffffffu, ct_branch());
+            emit(c, w);
+        }
         nv_bar(w, ct_branch());
         emit(c, w);
         return;
     case nir_intrinsic_load_shared: {
         int32_t base = (int32_t)nir_intrinsic_base(intr);
         enum nvmt mt = shared_vec_mt(intr->src[0].ssa, base, ncomp, dr);
+        int save = c->ntmp;
         nv_src addr = shared_addr(c, intr->src[0].ssa, &base);
+        addr = shared_addr_sm100(c, addr);
         if (mt != NV_MT_B32) {
             nv_lds(w, (uint8_t)dr, addr, base, mt, ct_mem());
             emit(c, w);
+            c->ntmp = save;
             return;
         }
         for (unsigned i = 0; i < ncomp; i++) {
@@ -1712,6 +1791,7 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
                    NV_MT_B32, ct_mem());
             emit(c, w);
         }
+        c->ntmp = save;
         return;
     }
     case nir_intrinsic_store_shared: {
@@ -1724,13 +1804,16 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
         if (!def_const(val, 0, &vc) && mask == (1u << nc) - 1u)
             mt = shared_vec_mt(intr->src[1].ssa, base, nc,
                                c->def_reg[val->index]);
+        int save0 = c->ntmp;
         nv_src addr = shared_addr(c, intr->src[1].ssa, &base);
+        addr = shared_addr_sm100(c, addr);
         if (mt != NV_MT_B32) {
             nv_sts(w, addr, nv_gpr((uint8_t)c->def_reg[val->index]), base, mt,
                    ct_store());
             if (c->store_guard >= 0)
                 nv_set_guard(w, nv_p((uint8_t)c->store_guard));
             emit(c, w);
+            c->ntmp = save0;
             return;
         }
         for (unsigned i = 0; i < val->num_components; i++) {
@@ -1744,6 +1827,7 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
             emit(c, w);
             c->ntmp = save;
         }
+        c->ntmp = save0;
         return;
     }
     case nir_intrinsic_ffma: {
@@ -1822,6 +1906,64 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
         emit(c, w);
         return;
     }
+    case nir_intrinsic_omma: {
+        /* sm_121a FP4 block-scaled MMA.  A (4 regs) and B (2 regs) are
+         * grouped 4/2-aligned by group_imma_a; C is zero (RZ) with the float
+         * accumulation done outside the instruction; D is the 4-aligned def
+         * run.  Results are coupled/fixed latency like IMMA, so consumers ride
+         * the NOP padding below (OMMA D lands ~30 cycles after issue). */
+        nir_def* cd[4];
+        int all_zero = 1;
+        for (int i = 0; i < 4; i++) {
+            cd[i] = intr->src[6 + i].ssa;
+            if (!zero_through_casts(cd[i], 0))
+                all_zero = 0;
+        }
+        if (!all_zero) {
+            fail(c, "omma: non-zero C accumulator not supported");
+            return;
+        }
+        int dr = dst_reg(c, &intr->def);
+        if (dr & 3) {
+            fail(c, "omma: D run not 4-aligned");
+            return;
+        }
+        int ar[4], br[2];
+        for (int i = 0; i < 4; i++) {
+            opnd o = get_opnd(c, intr->src[i].ssa, 0);
+            if (o.is_const) { fail(c, "omma: A operand is constant"); return; }
+            ar[i] = o.reg;
+            if (i && ar[i] != ar[i-1] + 1) { fail(c, "omma: A regs not contiguous"); return; }
+        }
+        if (ar[0] & 3) { fail(c, "omma: A run not 4-aligned"); return; }
+        for (int i = 0; i < 2; i++) {
+            opnd o = get_opnd(c, intr->src[4 + i].ssa, 0);
+            if (o.is_const) { fail(c, "omma: B operand is constant"); return; }
+            br[i] = o.reg;
+            if (i && br[i] != br[i-1] + 1) { fail(c, "omma: B regs not contiguous"); return; }
+        }
+        if (br[0] & 1) { fail(c, "omma: B run not 2-aligned"); return; }
+        opnd sfao = get_opnd(c, intr->src[10].ssa, 0);
+        opnd sfbo = get_opnd(c, intr->src[11].ssa, 0);
+        if (sfao.is_const || sfbo.is_const) {
+            fail(c, "omma: constant scale register");
+            return;
+        }
+        uint32_t w[4];
+        nv_ctrl ic = nv_ctrl_none();
+        ic.delay = 11; ic.yld = 1; ic.reuse = 0; ic.wt_mask = 0;
+        nv_omma(w, (uint8_t)dr, (uint8_t)ar[0], (uint8_t)br[0],
+                (uint8_t)sfao.reg, (uint8_t)sfbo.reg, ic);
+        emit(c, w);
+        for (int i = 0; i < 2; i++) {
+            uint32_t nw[4];
+            nv_ctrl nc = nv_ctrl_none();
+            nc.delay = i ? 8 : 13; nc.yld = 1; nc.wt_mask = 0;
+            nv_nop(nw, nc);
+            emit(c, nw);
+        }
+        return;
+    }
     case nir_intrinsic_h2f: {
         unsigned operand = 0;
         int high = 0;
@@ -1851,7 +1993,8 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
         /* a zero accumulator rides RZ like nvcc, so the C window is not
          * needed at all: 10 reserved registers instead of 14 */
         int c_is_zero = zero_through_casts(intr->src[6].ssa, 0);
-        int win = c_is_zero ? 6 : 10;
+        int u4_emul = (g_arch >= 100 && intr->intrinsic == nir_intrinsic_imma);
+        int win = u4_emul ? 26 : (c_is_zero ? 6 : 10);
         int base = c->imma_win >= 0 ? c->imma_win
                                     : (((c->max_reg + 1) + 1) & ~3) + 2;
         if (base + win > NV_GPR_LIMIT) {
@@ -1895,6 +2038,11 @@ static void emit_intrinsic(nv_ctx* c, nir_intrinsic_instr* intr, load_batch* bat
             for (int i = 0; i < 4; i++) e_mov(c, cw + i, cr);
         }
         uint32_t w[4];
+        if (u4_emul) {
+            emit_imma_u4_emul(c, base, dw, aw, bw, cw, c_is_zero);
+            c->ntmp = save;
+            return;
+        }
         nv_ctrl ic = ct_alu();
         /* nvcc's IMMA carries a wait mask (wt=0x04 on its B2 loads): it waits
          * for the fragment loads.  Our loads use B5, so wait B5. */
@@ -2229,6 +2377,10 @@ static bool same_scalar(const nir_alu_src* x, const nir_alu_src* y) {
 }
 
 static nir_instr* emit_lex_select(nv_ctx* c, nir_instr* first) {
+    /* Blackwell needs the full 13-cycle compare->select predicate latency;
+     * the 4-cycle fused chain mis-selects results on sm_121a (argmax ties). */
+    if (g_arch >= 100)
+        return NULL;
     if (nir_instr_as_alu(first)->op != nir_op_flt32 || c->pred_depth > 6 || c->store_guard >= 0)
         return NULL;
     const nir_op ops[] = {nir_op_flt32, nir_op_feq32,   nir_op_ilt32,  nir_op_iand,
@@ -2676,6 +2828,16 @@ static bool branch_value_only(nir_block* b) {
             switch (intr->intrinsic) {
             case nir_intrinsic_load_shared:
             case nir_intrinsic_load_ssbo:
+                /* On GB10 a NULL pointer argument reaches the kernel as GPU VA
+                 * 0 (there is no daemon scratch binding).  Keep guarded SSBO
+                 * loads in a real branch so a NULL arm is never speculated. */
+                if (g_arch >= 100)
+                    return false;
+                break;
+            case nir_intrinsic_load_global_offset:
+                if (g_arch >= 100)
+                    return false;
+                break;
             case nir_intrinsic_load_uniform:
             case nir_intrinsic_load_workgroup_id:
             case nir_intrinsic_load_num_workgroups:
@@ -3143,7 +3305,8 @@ static void touch(nv_ctx* c, nir_def* d, uint32_t pos) {
         if (di && di->type == nir_instr_type_intrinsic) {
             nir_intrinsic_instr* ii = nir_instr_as_intrinsic(di);
             if (ii->intrinsic == nir_intrinsic_imma ||
-                ii->intrinsic == nir_intrinsic_imma8)
+                ii->intrinsic == nir_intrinsic_imma8 ||
+                ii->intrinsic == nir_intrinsic_omma)
                 iv->align = 4;
             /* a wide LDG writes a consecutive aligned register run */
             if ((ii->intrinsic == nir_intrinsic_load_ssbo || ii->intrinsic == nir_intrinsic_load_global_offset) &&
@@ -3360,7 +3523,7 @@ static int iv_cmp(const void* a, const void* b) {
 static int alloc_run(nv_ctx* c, unsigned n, unsigned align) {
     if (align < 1) align = 1;
     int r0 = (c->first_alloc + (int)align - 1) & ~((int)align - 1);
-    for (int r = r0; r + (int)n <= (int)nv_hw_ga10b()->resources.allocatable_gprs; r += (int)align) {
+    for (int r = r0; r + (int)n <= (int)be_hw()->resources.allocatable_gprs; r += (int)align) {
         unsigned k = 0;
         while (k < n && !c->used[r + k]) k++;
         if (k < n) {
@@ -3403,7 +3566,8 @@ static void group_imma_a(nv_ctx* c, unsigned n) {
             if (instr->type != nir_instr_type_intrinsic) continue;
             nir_intrinsic_instr* ii = nir_instr_as_intrinsic(instr);
             if (ii->intrinsic != nir_intrinsic_imma &&
-                ii->intrinsic != nir_intrinsic_imma8) continue;
+                ii->intrinsic != nir_intrinsic_imma8 &&
+                ii->intrinsic != nir_intrinsic_omma) continue;
             unsigned idx[4];
             int ok = 1;
             for (int k = 0; k < 4; k++) {
@@ -5808,7 +5972,7 @@ static void group_imma_loads(nir_shader* nir, bool dynamic, nir_block* packed) {
                     (nir_intrinsic_access(ld) & ACCESS_VOLATILE)) { first = NULL; continue; }
                 int32_t offset;
                 nir_def *d = peel_const_offset(ld->src[1].ssa, &offset);
-                const struct nv_hw_profile *hw = nv_hw_ga10b();
+                const struct nv_hw_profile *hw = be_hw();
                 unsigned limit = block == packed || (dynamic && ld->intrinsic == nir_intrinsic_load_global_offset) ?
                                  hw->policy.compact_imma_load_pairs : hw->policy.imma_load_pairs;
                 if (!first || base != d || first->intrinsic != ld->intrinsic ||
@@ -6558,7 +6722,7 @@ static bool expand_readonly_private_array_loads(nir_shader* nir) {
             promoted += (uint64_t)sz * nthreads;
         }
     }
-    if (promoted <= nv_hw_ga10b()->resources.static_shared_bytes)
+    if (promoted <= be_hw()->resources.static_shared_bytes)
         return false;
     bool progress = false;
     nir_foreach_function_impl(impl, nir) {
@@ -6669,7 +6833,7 @@ static bool lower(nir_shader* nir, bool* compact, bool* mixed, uint32_t flags) {
     /* sm_87 caps static shared at 48KB; a private array promoted to a
      * per-thread shared slice can silently push a kernel past it, and the
      * resulting cubin traps at launch instead of failing to build. */
-    if (nir->info.shared_size > nv_hw_ga10b()->resources.static_shared_bytes)
+    if (nir->info.shared_size > be_hw()->resources.static_shared_bytes)
         return false;
     nir_lower_vars_to_ssa(nir);
     nir_lower_system_values(nir);
@@ -6750,6 +6914,82 @@ static bool lower(nir_shader* nir, bool* compact, bool* mixed, uint32_t flags) {
     return true;
 }
 
+/* sm_121a has no SASS U4/S4 IMMA (nvdisasm reports INVALID6/4/5; the
+ * instruction wedges the channel).  ptxas lowers m16n8k64.u4.s4 to two
+ * m16n8k32.u8.s8 IMMAs: low nibbles of A/B and high nibbles of A/B each
+ * expanded to bytes, then the two integer results are summed with C. */
+static void emit_imma_u4_emul(nv_ctx* c, int base, int dw, int aw, int bw,
+                              int cw, int c_is_zero) {
+    int al = base + 10, ah = base + 14, bl = base + 18, bh = base + 20;
+    int sc = base + 22;
+    uint32_t w[4];
+    for (int j = 0; j < 2; j++) {
+        int b = bw + j;
+        /* B low nibble -> sign-extended s8 bytes */
+        nv_lop3(w, (uint8_t)(bl + j), nv_gpr((uint8_t)b),
+                nv_imm(0x0f0f0f0fu), nv_zero(), 0xc0, nv_pt(), ct_alu());
+        emit(c, w);
+        nv_lop3(w, (uint8_t)sc, nv_gpr((uint8_t)(bl + j)),
+                nv_imm(0x08080808u), nv_zero(), 0xc0, nv_pt(), ct_alu());
+        emit(c, w);
+        nv_imad(w, (uint8_t)sc, nv_gpr((uint8_t)sc), nv_imm(0x1eu),
+                nv_zero(), 0, ct_alu());
+        emit(c, w);
+        nv_lop3(w, (uint8_t)(bl + j), nv_gpr((uint8_t)(bl + j)),
+                nv_gpr((uint8_t)sc), nv_zero(), 0xfc, nv_pt(), ct_alu());
+        emit(c, w);
+        /* B high nibble -> low nibble then sign-extended s8 bytes */
+        nv_shf(w, (uint8_t)(bh + j), nv_zero(), nv_gpr((uint8_t)b),
+               nv_imm(4), 1, 1, 0, 0, 1, ct_alu());
+        emit(c, w);
+        nv_lop3(w, (uint8_t)(bh + j), nv_gpr((uint8_t)(bh + j)),
+                nv_imm(0x0f0f0f0fu), nv_zero(), 0xc0, nv_pt(), ct_alu());
+        emit(c, w);
+        nv_lop3(w, (uint8_t)sc, nv_gpr((uint8_t)(bh + j)),
+                nv_imm(0x08080808u), nv_zero(), 0xc0, nv_pt(), ct_alu());
+        emit(c, w);
+        nv_imad(w, (uint8_t)sc, nv_gpr((uint8_t)sc), nv_imm(0x1eu),
+                nv_zero(), 0, ct_alu());
+        emit(c, w);
+        nv_lop3(w, (uint8_t)(bh + j), nv_gpr((uint8_t)(bh + j)),
+                nv_gpr((uint8_t)sc), nv_zero(), 0xfc, nv_pt(), ct_alu());
+        emit(c, w);
+    }
+    for (int i = 0; i < 4; i++) {
+        /* A low nibbles in place, high nibbles shifted down to bytes */
+        nv_lop3(w, (uint8_t)(al + i), nv_gpr((uint8_t)(aw + i)),
+                nv_imm(0x0f0f0f0fu), nv_zero(), 0xc0, nv_pt(), ct_alu());
+        emit(c, w);
+        nv_shf(w, (uint8_t)(ah + i), nv_zero(), nv_gpr((uint8_t)(aw + i)),
+               nv_imm(4), 1, 1, 0, 0, 1, ct_alu());
+        emit(c, w);
+        nv_lop3(w, (uint8_t)(ah + i), nv_gpr((uint8_t)(ah + i)),
+                nv_imm(0x0f0f0f0fu), nv_zero(), 0xc0, nv_pt(), ct_alu());
+        emit(c, w);
+    }
+    nv_ctrl ic = ct_alu();
+    ic.delay = 8; ic.yld = 1; ic.reuse = 0; ic.wt_mask = 0;
+    nv_imma(w, (uint8_t)al, (uint8_t)al, (uint8_t)bl, NV_RZ,
+            NV_IMMA_16832, NV_IMMA_U8, NV_IMMA_S8, 0, 1, 0, ic);
+    emit(c, w);
+    ic.delay = 11;
+    nv_imma(w, (uint8_t)ah, (uint8_t)ah, (uint8_t)bh, NV_RZ,
+            NV_IMMA_16832, NV_IMMA_U8, NV_IMMA_S8, 0, 1, 0, ic);
+    emit(c, w);
+    for (int i = 0; i < 2; i++) {
+        nv_ctrl nc = ct_alu();
+        nc.delay = i ? 8 : 13; nc.yld = 1; nc.wt_mask = 0;
+        nv_nop(w, nc);
+        emit(c, w);
+    }
+    for (int i = 0; i < 4; i++) {
+        nv_src cc = c_is_zero ? nv_zero() : nv_gpr((uint8_t)(cw + i));
+        nv_iadd3(w, (uint8_t)(dw + i), nv_gpr((uint8_t)(al + i)),
+                 nv_gpr((uint8_t)(ah + i)), cc, ct_alu());
+        emit(c, w);
+    }
+}
+
 static void compile_impl(nv_ctx* c, nir_function_impl* impl) {
     uint32_t w[4];
     c->impl = impl;
@@ -6796,16 +7036,23 @@ static void compile_impl(nv_ctx* c, nir_function_impl* impl) {
     c->pred_cache_reg = -1;
     c->pred_cache_p = -1;
     for (int i = 0; i < 8; i++) c->pred_def[i] = -1;
-    int has_imma = 0;
+    int has_imma = 0, has_u4 = 0, has_omma = 0;
     {
         nir_block *blk;
         nir_foreach_block(blk, impl) {
             nir_instr *ins;
             nir_foreach_instr(ins, blk) {
                 if (ins->type == nir_instr_type_intrinsic &&
+                    nir_instr_as_intrinsic(ins)->intrinsic == nir_intrinsic_omma)
+                    has_omma = 1;
+                if (ins->type == nir_instr_type_intrinsic &&
                     (nir_instr_as_intrinsic(ins)->intrinsic == nir_intrinsic_imma ||
-                     nir_instr_as_intrinsic(ins)->intrinsic == nir_intrinsic_imma8))
+                     nir_instr_as_intrinsic(ins)->intrinsic == nir_intrinsic_imma8)) {
                     has_imma = 1;
+                    if (g_arch >= 100 &&
+                        nir_instr_as_intrinsic(ins)->intrinsic == nir_intrinsic_imma)
+                        has_u4 = 1;
+                }
             }
         }
         if (has_imma) {
@@ -6823,6 +7070,8 @@ static void compile_impl(nv_ctx* c, nir_function_impl* impl) {
                 }
             }
             int win = all_zero ? 6 : 10;
+            if (g_arch >= 100 && has_u4)
+                win = 26;   /* +16: emulated u4/s4 uses AL/AH/BL/BH/scratch */
             /* lowest 2-mod-4 base above scratch/one/esc: A stays 4-aligned,
              * B 2-aligned, and every later allocation moves down with it */
             int w = ((c->first_alloc + 1) & ~3) + 2;
@@ -6867,14 +7116,22 @@ static void compile_impl(nv_ctx* c, nir_function_impl* impl) {
     if (c->failed)
         return;
     if (direct_imma) {
-        /* Removing four unused slots preserves every fragment's alignment. */
-        for (unsigned i = 0; i < c->ndefs; i++)
-            if (c->def_reg[i] >= c->first_alloc)
-                c->def_reg[i] -= 4;
-        c->first_alloc -= 4;
-        c->max_reg -= 4;
+        /* Removing four unused slots preserves every fragment's alignment;
+         * sm_121a u4/s4 emulation keeps the reserved temporary window. */
+        if (!(g_arch >= 100 && has_u4)) {
+            for (unsigned i = 0; i < c->ndefs; i++)
+                if (c->def_reg[i] >= c->first_alloc)
+                    c->def_reg[i] -= 4;
+            c->first_alloc -= 4;
+            c->max_reg -= 4;
+        }
         c->bp_n = 1;
         c->bp_reg[0] = c->imma_win;
+    } else if (has_omma) {
+        /* OMMA loads recompute their byte addresses per iteration; share one
+         * address pair so the kernel stays in the 40-register occupancy step. */
+        c->bp_cap = 1;
+        c->bp_n = 0;
     } else if (has_imma && c->imma_win >= 0 && c->mixed_weights) {
         c->bp_n = 3;
         /* A fourth address pair would cross the eight-register allocation boundary. */
@@ -6889,7 +7146,7 @@ static void compile_impl(nv_ctx* c, nir_function_impl* impl) {
      * occupancy -- is unchanged.  IMMA kernels are excluded: their fragment
      * window and address pairs grow above max_reg during emission and would
      * be pushed past the granule by the reservation. */
-    if (!has_imma) {
+    if (!has_imma && !has_omma) {
         nir_block* blk;
         nir_foreach_block(blk, impl) {
             nir_instr* ins;
@@ -6942,11 +7199,37 @@ static void compile_impl(nv_ctx* c, nir_function_impl* impl) {
         nv_nop(w, ct_alu());
         c->cc_slot[i] = nv_asm_emit(c->out, w);
     }
+    if (g_arch >= 100 && c->shared_bytes > 0) {
+        /* Blackwell shared-window base is UR6 = 0x400 + (SR_CgaCtaId << 24)
+         * exactly as nvcc computes it; shared accesses fold it into a GPR
+         * address with LEA and use the plain LDS/STS form. */
+        nv_s2ur(w, 5, 0x88, ct_ldcu()); /* SR_CgaCtaId */
+        emit(c, w);
+        {
+            /* Uniform MOV/LEA need enough fixed delay before the consumer on
+             * Blackwell; nvcc uses 7 cycles before ULEA. */
+            nv_ctrl mu = ct_alu();
+            mu.delay = 8;
+            nv_umov(w, 6, nv_imm(0x400), mu);
+            emit(c, w);
+        }
+        nv_ulea(w, 6, 5, 6, 0x18, ct_alu());
+        emit(c, w);
+    }
     for (unsigned b = 0; b < NV_MAX_SSBO; b++) {
         if (!c->ssbo_used[b])
             continue;
-        nv_uldc(w, NV_GLOBAL_UR, 0, NV_CB0_GLOBAL_BASE, NV_MT_B64, 1, ct_alu());
+        nv_uldc(w, NV_GLOBAL_UR, 0, NV_CB0_GLOBAL_BASE, NV_MT_B64, 1, ct_ldcu());
         emit(c, w);
+        {
+            /* Blackwell LDCU is variable-latency: drain it before the body can
+             * issue an LDG/STG that consumes the descriptor UR pair. */
+            nv_ctrl wc = nv_ctrl_none();
+            wc.wt_mask = 0x20;
+            wc.delay = 1;
+            nv_nop(w, wc);
+            emit(c, w);
+        }
         break;
     }
     emit_cf_list(c, &impl->body);
@@ -7019,6 +7302,20 @@ static void sched_srcs(const uint32_t w[4], unsigned op, unsigned form,
         *nout = n;
         return;
     }
+    if (op == 0x07f && (unsigned)nv_get_field(w, 0, 12) == 0x47f) { /* OMMA */
+        r = (unsigned)nv_get_field(w, 24, 32);
+        if (r != 255) for (int k = 0; k < 4 && r + k < 255; k++) out[n++] = (int)r + k;
+        r = (unsigned)nv_get_field(w, 32, 40);
+        if (r != 255) for (int k = 0; k < 2 && r + k < 255; k++) out[n++] = (int)r + k;
+        r = (unsigned)nv_get_field(w, 64, 72);
+        if (r != 255) for (int k = 0; k < 4 && r + k < 255; k++) out[n++] = (int)r + k;
+        r = (unsigned)nv_get_field(w, 40, 48);
+        if (r != 255) out[n++] = (int)r;
+        r = (unsigned)nv_get_field(w, 52, 60);
+        if (r != 255) out[n++] = (int)r;
+        *nout = n;
+        return;
+    }
     if (op == 0x037) {                    /* IMMA: A 4 regs, B 2, C 4 */
         r = (unsigned)nv_get_field(w, 24, 32);
         if (r != 255) for (int k = 0; k < 4 && r + k < 255; k++) out[n++] = (int)r + k;
@@ -7026,6 +7323,17 @@ static void sched_srcs(const uint32_t w[4], unsigned op, unsigned form,
         if (r != 255) for (int k = 0; k < 2 && r + k < 255; k++) out[n++] = (int)r + k;
         r = (unsigned)nv_get_field(w, 64, 72);
         if (r != 255) for (int k = 0; k < 4 && r + k < 255; k++) out[n++] = (int)r + k;
+        *nout = n;
+        return;
+    }
+    if (op == 0x1a8) {                    /* ATOMG (Blackwell/GA10B form): addr64 + data */
+        r = (unsigned)nv_get_field(w, 24, 32);
+        if (r != 255) {
+            out[n++] = (int)r;
+            if (r + 1 < 255) out[n++] = (int)r + 1;
+        }
+        r = (unsigned)nv_get_field(w, 32, 40);
+        if (r != 255) out[n++] = (int)r;
         *nout = n;
         return;
     }
@@ -7093,6 +7401,7 @@ static void sched_scoreboards(nv_asm* a) {
             dw = mt == 6 ? 4 : mt == 5 ? 2 : 1;
         }
         if (op == 0x037 || op == 0x038) dw = 4;         /* IMMA D window */
+        if (op == 0x07f && (unsigned)nv_get_field(w, 0, 12) == 0x47f) dw = 4; /* OMMA */
         /* Six cycles from LOP3 to in-place or U8 A inputs are not safe on GA10B. */
         if (op == 0x037 && k) {
             unsigned a_reg = nv_get_field(w, 24, 32);
@@ -7109,7 +7418,7 @@ static void sched_scoreboards(nv_asm* a) {
         bool prod = wr != 7;
         bool store = wr == 7 && rd != 7;
         if (op == 0x184) need |= pending_stores;
-        bool drain = sched_cf(op) || store || op == 0x1a8;
+        bool drain = sched_cf(op) || store;
         if (drain) {
             need |= outstanding;
             outstanding = 0;
@@ -7384,7 +7693,8 @@ bool nv_be_compile_compute_ex(nir_shader* cs, struct nv_be_result* res,
     nv_ctx* c = calloc(1, sizeof(*c));
     c->store_guard = -1;
     c->mixed_weights = mixed;
-    const struct nv_hw_profile *hw = nv_hw_ga10b();
+    c->shared_bytes = nir->info.shared_size;
+    const struct nv_hw_profile *hw = be_hw();
     c->bp_cap = mixed ? hw->policy.mixed_address_pairs :
                 compact ? hw->policy.compact_address_pairs : hw->policy.address_pairs;
     nv_asm* asmb = malloc(sizeof(*asmb));
@@ -7423,6 +7733,8 @@ bool nv_be_compile_compute_ex(nir_shader* cs, struct nv_be_result* res,
          * up to a multiple of 8, minimum 32 (nvcc kernels never declare less). */
         res->meta.num_gprs = nv_hw_declared_gprs(hw, (uint32_t)c->max_reg);
         res->meta.shared_bytes = nir->info.shared_size;
+        if (g_arch >= 100 && nir->info.shared_size > 0)
+            res->meta.shared_bytes += 1024; /* Blackwell reserved shared head */
         res->meta.local_bytes = nir->scratch_size;
         res->meta.local_size[0] = nir->info.workgroup_size[0];
         res->meta.local_size[1] = nir->info.workgroup_size[1];

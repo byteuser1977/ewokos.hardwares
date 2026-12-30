@@ -121,6 +121,26 @@ static int vic_worth(int32_t w, int32_t h, int32_t min_px) {
 	return w > 0 && h > 0 && (int64_t)w * h >= min_px;
 }
 
+/* Canvas backing policy: Orin keeps shm canvases cacheable (WRBACK) so the
+   CPU compositor runs at full cached speed; cache maintenance around VIC / GPU
+   physical access is handled in this back end and in g2dd. */
+int32_t bsp_g2d_canvas_cacheable(void) {
+	return 1;
+}
+
+static void vic_cache_full(void* p, int32_t w, int32_t h, int op) {
+	if(p == NULL || w <= 0 || h <= 0)
+		return;
+	uint64_t left = (uint64_t)(uint32_t)w * (uint64_t)(uint32_t)h * 4u;
+	uint8_t* b = (uint8_t*)p;
+	while(left > 0) {
+		uint32_t n = left > (16u << 20) ? (16u << 20) : (uint32_t)left;
+		sys_cache_op(b, n, op);
+		b += n;
+		left -= n;
+	}
+}
+
 int32_t bsp_g2d_init(void) {
 	/* Software engine always works; probe the gated VIC path so an
 	   opted-in board reports availability once.  Never fail init. */
@@ -187,10 +207,13 @@ int32_t bsp_g2d_blt(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t src_w, in
 			vic_buf_ok(src_phy, src_w) &&
 			vic_buf_ok(dst_phy, dst_w) &&
 			vic_rect_ok(sx, sy, sw, sh) && vic_rect_ok(dx, dy, dw, dh)) {
+		vic_cache_full(argb_src, src_w, src_h, SYS_CACHE_OP_CLEAN);
+		vic_cache_full(argb_dst, dst_w, dst_h, SYS_CACHE_OP_CLEAN);
 		int rc = bsp_vic_blit(src_phy, (uint32_t)src_w * 4u, src_w, src_h,
 				sx, sy, sw, sh,
 				dst_phy, (uint32_t)dst_w * 4u, dst_w, dst_h, dx, dy, 0);
 		if (rc == 0) {
+			vic_cache_full(argb_dst, dst_w, dst_h, SYS_CACHE_OP_INVAL);
 			__atomic_fetch_add(&g_n_blt, 1, __ATOMIC_RELAXED);
 			return G2D_OK;
 		}
@@ -240,10 +263,13 @@ int32_t bsp_g2d_rotate(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t src_w,
 		int32_t rw = (degree == 90 || degree == 270) ? src_h : src_w;
 		int32_t rh = (degree == 90 || degree == 270) ? src_w : src_h;
 		if (dst_w == rw && dst_h == rh) {
+			vic_cache_full(argb_src, src_w, src_h, SYS_CACHE_OP_CLEAN);
+			vic_cache_full(argb_dst, dst_w, dst_h, SYS_CACHE_OP_CLEAN);
 			int rc = bsp_vic_blit(src_phy, (uint32_t)src_w * 4u, src_w, src_h,
 					0, 0, src_w, src_h,
 					dst_phy, (uint32_t)dst_w * 4u, dst_w, dst_h, 0, 0, degree);
 			if (rc == 0) {
+				vic_cache_full(argb_dst, dst_w, dst_h, SYS_CACHE_OP_INVAL);
 				__atomic_fetch_add(&g_n_rot, 1, __ATOMIC_RELAXED);
 				return G2D_OK;
 			}
@@ -362,6 +388,7 @@ int32_t bsp_g2d_blt_phy(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t src_w
 		klog("orin g2d: scan-out probe marked 0x%llx, VIC push %dx%d\n",
 				(unsigned long long)dst_phy, sw, sh);
 	}
+	vic_cache_full(argb_src, src_w, src_h, SYS_CACHE_OP_CLEAN);
 	int rc = bsp_vic_blit_xrgb(src_phy, (uint32_t)src_w * 4u, src_w, src_h,
 			sx, sy, sw, sh, dst_phy, dst_pitch, dst_w, dst_h, dx, dy, 0);
 	if (probe != NULL)
@@ -405,6 +432,7 @@ int32_t bsp_g2d_rotate_phy(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t sr
 		return G2D_ERR_FAILED;
 	if ((uint64_t)dst_h * dst_pitch > dst_size)
 		return G2D_ERR_FAILED;
+	vic_cache_full(argb_src, src_w, src_h, SYS_CACHE_OP_CLEAN);
 	int rc = bsp_vic_blit_xrgb(src_phy, (uint32_t)src_w * 4u, src_w, src_h,
 			sx, sy, sw, sh, dst_phy, dst_pitch, dst_w, dst_h, dx, dy, degree);
 	if (rc == 0) {

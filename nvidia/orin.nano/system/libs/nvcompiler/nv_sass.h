@@ -133,6 +133,7 @@ enum nvevict { NV_EV_FIRST=0, NV_EV_NORMAL=1, NV_EV_LAST=2, NV_EV_LASTUSE=3,
 #define NV_SR_GLOBALTIMER_HI 0x61
 
 /* ---- low-level field helpers (exposed for tests) ------------------------ */
+void nv_sass_set_arch(int sm);   /* 87 (default) or 121 (GB10/Blackwell) */
 void nv_set_field(uint32_t w[4], unsigned lo, unsigned hi, uint64_t val);
 uint64_t nv_get_field(const uint32_t w[4], unsigned lo, unsigned hi);
 void nv_set_ctrl(uint32_t w[4], nv_ctrl c);
@@ -236,7 +237,8 @@ void nv_stg(uint32_t out[4], nv_src addr, int addr64, nv_src uaddr, nv_src data,
  * addr is a 64-bit GPR pair holding the full address; subop 0=ADD 1=MIN
  * 2=MAX (32-bit integer).  Encoding transcribed from nvcc sm_87 output. */
 void nv_atomg(uint32_t out[4], uint8_t dst, nv_src addr, int addr64,
-              nv_src data, int32_t offset, uint32_t subop, nv_ctrl c);
+              nv_src data, nv_src uaddr, int32_t offset, uint32_t subop,
+              int blackwell, nv_ctrl c);
 /* shared / local load/store (LDS/STS, LDL/STL) */
 void nv_lds(uint32_t out[4], uint8_t dst, nv_src addr, int32_t offset,
             enum nvmt mt, nv_ctrl c);
@@ -273,6 +275,10 @@ enum nv_imma_fmt { NV_IMMA_U8 = 0, NV_IMMA_S8 = 1, NV_IMMA_U4 = 4, NV_IMMA_S4 = 
 void nv_imma(uint32_t out[4], uint8_t rd, uint8_t ra, uint8_t rb, uint8_t rc,
              enum nv_imma_size size, enum nv_imma_fmt fmt_a,
              enum nv_imma_fmt fmt_b, int row_a, int col_b, int sat, nv_ctrl c);
+/* sm_121a OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X: block-scaled FP4 MMA.
+ * D/A are 4-reg windows, B a 2-reg window; sfa/sfb are single regs. */
+void nv_omma(uint32_t out[4], uint8_t rd, uint8_t ra, uint8_t rb,
+             uint8_t sfa, uint8_t sfb, nv_ctrl c);
 
 /* control flow */
 void nv_bra(uint32_t out[4], int32_t rel_dwords, nv_pred cond, nv_ctrl c);
@@ -295,6 +301,10 @@ void nv_warpsync(uint32_t out[4], uint32_t mask, nv_ctrl c);
 
 /* special-register moves */
 void nv_s2r(uint32_t out[4], uint8_t dst, uint8_t idx, nv_ctrl c);
+/* Blackwell uniform special-register read and uniform LEA (URd = (URa << shift) + URb). */
+void nv_s2ur(uint32_t out[4], uint8_t udst, uint8_t idx, nv_ctrl c);
+void nv_ulea(uint32_t out[4], uint8_t udst, uint8_t a, uint8_t b,
+             unsigned shift, nv_ctrl c);
 void nv_cs2r(uint32_t out[4], uint8_t dst, uint8_t idx, int dst64, nv_ctrl c);
 void nv_r2ur(uint32_t out[4], uint8_t udst, nv_src src, nv_ctrl c);
 

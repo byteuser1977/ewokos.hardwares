@@ -442,6 +442,11 @@ void bsp_eth_irq_enable(int enable) {
     if (_eth_backend == 1) r8125_irq_enable(enable);
 }
 
+uint32_t bsp_eth_link_gen(void) {
+    if (_eth_backend == 1) return r8125_link_gen();
+    return 0;
+}
+
 int bsp_eth_read_mac(uint8_t mac[6]) {
     if (_eth_backend == 2) return aqc113_read_mac(mac);
     return _eth_backend == 1 ? r8125_read_mac(mac) : rtl8139_read_mac(mac);

@@ -19,6 +19,18 @@ stages of completeness.
 > `porting.qemu/` at the repository root, not a target under `hardwares/`. See
 > the top-level `README.md` for that quick start.
 
+## Platform Porting Specification (Summary)
+
+All new board ports must follow the full [EwokOS new-platform porting specification](../skills/ewokos-new-platform-porting/SKILL.md) in the main repository (`skills/ewokos-new-platform-porting/`; Chinese version `SKILL.zh.md`). Key requirements:
+
+- **Minimal shared-code changes**: keep port code in `hardwares/<target>/`; shared changes must be generic/platform-agnostic; machine-name macros, board branches, and per-board overrides are forbidden.
+- **Use global frameworks**: drivers/buses go through shared VFS/display/network/USB/GPIO/HID frameworks and `bsp_*` contracts; no parallel frameworks or board-specific interface semantics.
+- **Unified build and packaging**: board `kernel/config.mk`+`Makefile`+`make.bsp` using platform make rules, and board `system/make.inc`+`Makefile` (`basic`/`network`/`gui`/`x`→`final`; artifacts under `system/build_$(ARCH)/$(HW)/`); no host absolute paths or private build defaults.
+- **Mandatory functions**: kernel BSP boot/CPU entry, `sys_info_init_arch`/`arch_vm`/`kalloc_arch`, UART, interrupts/timers, boot storage read (`sd_init` plus bootfs or SD hooks); libbsp implements all 5 `bsp_init_*`, `bsp_sd_init`, `bsp_bootfs_*`, and `bsp_nvme_*` (failure stubs allowed when unused); feature contracts (`bsp_eth_*`, `bsp_gpio_*`, `bsp_fb_*`/`displayd_t`, `bsp_usb_*`, etc.) are required only when that capability is enabled.
+- **Boot and media**: kernel loaded at `LOAD_ADDRESS` with bootinfo; shared init path (`core`/`vfsd`/`sdfsd`/bootfs/`switchroot`/profiles/rescue); ext2/ext3 root (`mke2fs -b 4096 -I 128`), `rootfs = auto|self|sd|usb|nvme`, GPT partitions validated beyond type GUID, kernel/userland boot read hooks kept in sync.
+- **ABI and compatibility**: shared headers staged via `KERNEL_H`; syscall numbers append-only with reserved slots; `sys_info_t`/`sys_state_t` tail-append only and `proc_info[]` last; kernel and all userland rebuilt together for config/page-size/SMP/ABI changes.
+- **Debug and verification**: serial logs/stage hooks, QEMU GDB/disassembly, high-risk real-hardware guard (explicit user consent + watchdog/one-shot fallback), waits matching both success and terminal failure markers, validation on RAMFS/QEMU before persistent media, dual-branch builds/md5 checks, and a board `README.md` that records progress/status, build, update/deployment, and regression test flow and is updated with every platform code change.
+
 ## Directory Layout
 
 ```text
@@ -31,6 +43,7 @@ hardwares/
 ├── lego.ev3/               # LEGO Mindstorms EV3 (ARM926EJ-S)
 ├── miyoo/                  # Miyoo retro handheld (Allwinner sunxi)
 ├── nvidia/
+│   ├── dgx.spark/          # NVIDIA DGX Spark (GB10 Grace Blackwell, ACPI/UEFI boot)
 │   ├── orin.nano/          # NVIDIA Jetson Orin Nano (Tegra234, GA10B GPU)
 │   └── orin.nx/            # NVIDIA Jetson Orin NX 16GB on HDMI carriers (orin.nano user space)
 ├── orangepi/               # Orange Pi (Allwinner)
@@ -98,6 +111,7 @@ validation depth varies by board.
 | `qcom/8gen3/` | Radxa Dragon QCOM8GEN3 · Qualcomm SC8280XP (8cx Gen3) | `aarch64` v8 | **Adreno 690** (a6xx) 2D/3D + compute; Hexagon NPU | yes | Real HW (UEFI + PXE boot, NVMe rootfs) | Active HW port |
 | `nvidia/orin.nano/` | NVIDIA Jetson Orin Nano · Tegra234 | `aarch64` v8 | **GA10B** (Ampere, sm_87) compute + 3D; VIC 2D | yes | Real HW (UEFI loader) | Bring-up port, GPU board-verified |
 | `nvidia/orin.nx/` | NVIDIA Jetson Orin NX 16GB · Tegra234 | `aarch64` v8 | **GA10B** (inherits `orin.nano`) | yes | Real HW (UEFI loader, HDMI) | GPU and LLM board-verified |
+| `nvidia/dgx.spark/` | NVIDIA DGX Spark · GB10 Grace Blackwell | `aarch64` v8 | **GB10 Blackwell** (GSP-RM/CE/PGL/Vulkan/OpenCL) + `bsp_g2d` | yes (20 cores) | Real HW (UEFI + ACPI boot, ext3 RAMFS) | Active; WiFi/BT/GPU/display stack board-verified |
 | `clockwork/picocalc/` | ClockworkPi PicoCalc · Rockchip RK3506 | `arm` v7 | none (framebuffer) | yes | QEMU (`raspi2b`) + real HW | Specialized board port |
 | `powkiddy/rk3128/` | Rockchip RK3128 board | `arm` v7 | none (framebuffer) | yes | QEMU (`raspi2b`) + real HW | In-tree port |
 | `miyoo/` | Miyoo handheld · Allwinner sunxi | `arm` v7 (Cortex-A7) | none (framebuffer) | yes | Real HW | Active handheld port |
@@ -106,10 +120,10 @@ validation depth varies by board.
 | `qemu.riscv/` | QEMU RISC-V `virt` | `rv64` | none | yes (4 cores) | QEMU (MTTCG) | Active SMP desktop port |
 | `x86/` | x86 / x86_64 PC | `x86` (`x64`) | none (VBE/framebuffer) | yes (4 cores) | QEMU (`pc`) | Machine-local kernel + system |
 
-The Raspberry Pi families use VideoCore, `qcom/8gen3` drives an Adreno 690 and
-`nvidia/orin.nano` a GA10B (+ the VIC 2D engine); the Rockchip, Allwinner, EV3,
-RISC-V, and x86 ports drive a plain framebuffer with the software/NEON/SSE
-`bsp_g2d` paths.
+The Raspberry Pi families use VideoCore, `qcom/8gen3` drives an Adreno 690,
+`nvidia/orin.nano` a GA10B (+ the VIC 2D engine), `nvidia/dgx.spark` a GB10
+Blackwell GPU; the Rockchip, Allwinner, EV3, RISC-V, and x86 ports drive a
+plain framebuffer with the software/NEON/SSE `bsp_g2d` paths.
 
 ---
 
@@ -203,8 +217,9 @@ RISC-V, and x86 ports drive a plain framebuffer with the software/NEON/SSE
   the separate **VIC** engine handles 2D (fill/blit/scale/rotate) and is
   integrated into the xwin desktop. Build gate `PGL_G3D=yes`.
 - **drivers**: `ga10bd`, `gpud`, `fbdisplayd`, `fand`, `gpiod`, `i2cd`,
-  `pcied`, `uartd`, `net`, plus probe/diag tools (`vicprobe`, `dceprobe`,
-  `bpmpdiag`, `g3dtest`, `orinmon`).
+  `pcied`, `uartd`, `net`, `wland` (RTL8822CE: scan, WPA2-PSK/CCMP, netd data
+  path), plus probe/diag tools (`vicprobe`, `dceprobe`, `bpmpdiag`, `g3dtest`,
+  `orinmon`, `wifiprobe`).
 - **docs/**: `ga10b-3d-handover.md`, `nvcompiler-handover.md`,
   `vic-2d-handover.md`, `display-4k-handover.md` — register-level evidence
   for the whole bring-up.
@@ -217,6 +232,25 @@ RISC-V, and x86 ports drive a plain framebuffer with the software/NEON/SSE
 - **Own parts**: the kernel MPIDR table, a loader that adopts the HDMI
   scan-out UEFI already drives and can read a large boot ramfs from NVMe
   extents, plus `libs/bsp` and `fbdisplayd` for that scan-out. See its README.
+
+### `nvidia/dgx.spark/` — NVIDIA DGX Spark (GB10 Grace Blackwell)
+
+- **Config**: `ARCH=aarch64` v8, `HW=dgx.spark`, `PAGE_SIZE=16k`, `SMP=yes`
+  (20 cores: 10×X925 + 10×A725) plus a UP `kernel_up.bin`; UEFI loader with
+  ACPI table discovery, `rootfs=self` ext3 boot RAMFS, and an SBSA watchdog
+  reset path to the firmware default boot entry.
+- **libs**: `bsp` (bootfs/RAMFS, NVMe block, GOP framebuffer, `bsp_bt`,
+  `bsp_gpu/g2d/g3d/cl` contracts), `gb10pglc` (PGL GPU compiler backend), and
+  the `gpu/` GSP-RM/CE/PGL user-space daemon `gpuinit` (SMMUv3, SEC2 COTv2,
+  GSP-RM 580).
+- **drivers**: `uartd`, `fbdisplayd`, `wland` (MT7925 WiFi), `btusbd` (polled
+  xHCI + MT7925 Bluetooth), `tempd`, `rtcd`, `powerd`, `rngd`, `watchdogd`,
+  `kmsgd`, `ethd`, `ext4fsd`, `zerod`/`fulld`, reusing shared `displaymand`,
+  `sdfat32fsd`, `g2dd`, `btd`, `netd`, `timed`, `xserverd`.
+- **docs**: build/deploy/regression flow and platform facts are in the board
+  `README.md`; firmware provenance is in `firmware/README.md`. Known limits:
+  RTL8127 wired NIC link is down after a cold power state, ConnectX-7 has no
+  driver, display modeset and external USB hub/HID/MSC are not implemented.
 
 ### `clockwork/picocalc/` — ClockworkPi PicoCalc (Rockchip RK3506)
 

@@ -1,15 +1,15 @@
 /*
- * main.c - /dev/wl0 vdevice glue for the Intel WLAN driver (iwlm).
+ * main.c - /dev/wl0 vdevice glue for the MT7925 WLAN driver.
  *
  * netd talks to us as a char device: reads return one ethernet frame,
- * writes carry ether_tap's batched [u16 len][frame] entries. xwifi
- * drives scan/connect through dev.cmd; both are enqueue-only, the
- * worker thread owns every firmware interaction (sync dev.cmd blocked
- * the IPC handler with PBKDF2 + firmware waits and maxed the CPU).
+ * writes carry ether_tap's batched [u16 len][frame] entries. xwifi /
+ * wificonf drive scan/connect through dev.cmd. All firmware/hardware
+ * access is owned by a single worker thread (async dev.cmd).
  */
 #include <ewoksys/vdevice.h>
 #include <ewoksys/vfsc.h>
 #include <ewoksys/kernel_tic.h>
+#include <ewoksys/netdev.h>
 #include <tinyjson/tinyjson.h>
 
 #include <pthread.h>
@@ -17,36 +17,35 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 
-#include "iwlm.h"
+#include "mt7925/mt7925.h"
 #include "utils/log.h"
 #include "utils/config.h"
+#include "utils/qbuf.h"
 
-#define WLAN_FW_DIR "/usr/lib/firmware"
-
-/* one NIC per system */
-static struct iwlm_dev _iwlm_dev;
-struct iwlm_dev *iwlm = &_iwlm_dev;
-
-/* async dev.cmd slots (iwlm_dev.pending_cmd values) */
 #define WLAN_CMD_NONE    0
 #define WLAN_CMD_SCAN    1
 #define WLAN_CMD_CONNECT 2
 
+#define AUTO_RETRY_MS    10000
+#define TXQ_FRAMES       128
+
+static struct mt_dev _mt_dev;
+struct mt_dev *mt = &_mt_dev;
+
+static queue_buffer_t *txq;
 static pthread_mutex_t cmd_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t worker_tid;
-
-static int init_error;              /* <0: bring-up failed */
 static bool worker_started;
-static bool scan_ready;             /* d->aps holds a finished scan */
-static char cur_ssid[33];           /* ssid we connect(ed) to */
-static uint32_t next_auto_ms;       /* next auto-connect attempt */
-static bool manual_connect;         /* executing a dev.cmd connect */
-
-#define AUTO_RETRY_MS 10000
-#define SCAN_TIMEOUT_MS 15000
-
-/* ---------------- helpers ---------------- */
+static int init_error;
+static bool scan_ready;
+static char cur_ssid[33];
+static uint32_t next_auto_ms;
+static bool manual_connect;
+static int link_gen;
+static const char *log_path;
+static vdevice_t *wdev;
 
 static void fmt_mac(const u8 *m, char *out, int out_len)
 {
@@ -58,72 +57,67 @@ static const char *state_name(void)
 {
     if (init_error)
         return "idle";
-    switch (iwlm->state) {
-    case IWLM_STATE_SCANNING:
+    switch (mt->state) {
+    case MT_STATE_SCANNING:
         return "scanning";
-    case IWLM_STATE_AUTHENTICATING:
-    case IWLM_STATE_ASSOCIATING:
-    case IWLM_STATE_EAPOL:
+    case MT_STATE_AUTH:
+    case MT_STATE_ASSOC:
+    case MT_STATE_EAPOL:
         return "connecting";
-    case IWLM_STATE_CONNECTED:
+    case MT_STATE_CONNECTED:
         return "connected";
-    case IWLM_STATE_FW_LOADED:
+    case MT_STATE_FW_LOADED:
         return "idle";
     default:
         return "unknown";
     }
 }
 
-static void ap_security(const struct iwlm_ap_info *ap, char *auth,
-                        char *cipher)
+static void ap_security(const struct mt_ap_info *ap, char *auth, char *cipher)
 {
     if (!ap->has_rsn) {
         strcpy(auth, "open");
         cipher[0] = 0;
         return;
     }
-    strcpy(auth, ap->rsn_akm == 2 ? "WPA2-PSK" : "WPA2");
-    strcpy(cipher, ap->rsn_pairwise == 4 ? "CCMP" : "?");
+    if (ap->rsn_akm == 2 && ap->rsn_pairwise == 4) {
+        strcpy(auth, "WPA2-PSK");
+        strcpy(cipher, "CCMP");
+    } else if (ap->rsn_akm == 2) {
+        strcpy(auth, "WPA2-PSK");
+        cipher[0] = 0;
+    } else {
+        strcpy(auth, "WPA2");
+        cipher[0] = 0;
+    }
 }
 
 static bool ap_in_scan(const char *ssid)
 {
     int i;
-
-    for (i = 0; i < iwlm->n_aps; i++) {
-        struct iwlm_ap_info *ap = &iwlm->aps[i];
+    for (i = 0; i < mt->n_aps; i++) {
+        struct mt_ap_info *ap = &mt->aps[i];
         if (ap->ssid_len && !strcmp((const char *)ap->ssid, ssid))
             return true;
     }
     return false;
 }
 
-/* ---------------- scan / connect (worker thread only) ---------------- */
+/* ---------------- worker-only operations ---------------- */
 
 static int do_scan(void)
 {
-    int waited;
     int ret;
 
-    if (iwlm->state != IWLM_STATE_FW_LOADED)
-        return -1;                  /* busy connecting / connected */
+    if (mt->state != MT_STATE_FW_LOADED)
+        return -1;
     scan_ready = false;
-    ret = iwlm_mvm_scan_start(iwlm);
+    ret = mt_mlme_scan_start(mt);
     if (ret)
         return ret;
-    for (waited = 0; waited < SCAN_TIMEOUT_MS; waited += 10) {
-        iwlm_trans_rx_poll(iwlm);
-        if (iwlm->scan_done)
-            break;
-        usleep(10000);
-    }
-    iwlm->state = IWLM_STATE_FW_LOADED;
-    if (!iwlm->scan_done) {
-        slog("iwlm: scan timed out\n");
-        return -2;
-    }
     scan_ready = true;
-    slog("iwlm: scan done, %d APs\n", iwlm->n_aps);
+    brcm_log("wland: scan done, %d APs\n", mt->n_aps);
+    brcm_log_flush();
     return 0;
 }
 
@@ -131,16 +125,14 @@ static int do_connect(const char *ssid, const char *cred)
 {
     int ret;
 
-    if (iwlm->state == IWLM_STATE_CONNECTED) {
+    if (mt->state == MT_STATE_CONNECTED) {
         pthread_mutex_lock(&cmd_mutex);
         bool same = !strcmp(cur_ssid, ssid);
         pthread_mutex_unlock(&cmd_mutex);
         if (same)
             return 0;
-        iwlm_mvm_disconnect(iwlm);
+        mt_mlme_disconnect(mt);
     }
-
-    /* connect needs the AP in the scan cache; scan if it is missing */
     if (!ap_in_scan(ssid) && do_scan())
         return -1;
 
@@ -148,22 +140,30 @@ static int do_connect(const char *ssid, const char *cred)
     snprintf(cur_ssid, sizeof(cur_ssid), "%s", ssid);
     pthread_mutex_unlock(&cmd_mutex);
 
-    ret = iwlm_mvm_connect(iwlm, ssid, cred);
+    ret = mt_mlme_connect(mt, ssid, cred);
     if (ret) {
         pthread_mutex_lock(&cmd_mutex);
         cur_ssid[0] = 0;
         pthread_mutex_unlock(&cmd_mutex);
+        brcm_log("wland: connect %s failed %d\n", ssid, ret);
+        brcm_log_flush();
         return ret;
     }
+    link_gen++;
+    brcm_log("wland: connected %s\n", ssid);
+    brcm_log_flush();
     return 0;
 }
 
-/* auto-connect: try every configured network visible in the scan */
 static void auto_connect_step(void)
 {
     int idx;
 
-    if (init_error || iwlm->state != IWLM_STATE_FW_LOADED)
+    if (init_error || mt->state != MT_STATE_FW_LOADED)
+        return;
+    /* No saved networks: keep the radio idle. Setup/statusbar trigger scans on
+       demand through WLAN_CMD_SCAN; periodic scans only serve auto-connect. */
+    if (config_get_ssid(0) == NULL)
         return;
     if ((int32_t)(kernel_tic_ms(0) - next_auto_ms) < 0)
         return;
@@ -182,7 +182,7 @@ static void auto_connect_step(void)
             cred = config_get_passwd(idx);
         if (!cred || !ap_in_scan(ssid))
             continue;
-        slog("iwlm: auto-connect %s\n", ssid);
+        brcm_log("wland: auto-connect %s\n", ssid);
         if (do_connect(ssid, cred) == 0)
             return;
     }
@@ -194,30 +194,27 @@ static void run_pending_cmd(void)
     char ssid[33], pass[65];
 
     pthread_mutex_lock(&cmd_mutex);
-    cmd = iwlm->pending_cmd;
-    iwlm->pending_cmd = WLAN_CMD_NONE;
-    memcpy(ssid, iwlm->cmd_ssid, sizeof(ssid));
-    memcpy(pass, iwlm->cmd_pass, sizeof(pass));
+    cmd = mt->pending_cmd;
+    mt->pending_cmd = WLAN_CMD_NONE;
+    memcpy(ssid, mt->cmd_ssid, sizeof(ssid));
+    memcpy(pass, mt->cmd_pass, sizeof(pass));
     pthread_mutex_unlock(&cmd_mutex);
 
     if (cmd == WLAN_CMD_SCAN) {
-        /* informational while connected is not supported: fw scan would
-         * move the phy off-channel and the rx demux would drop data */
-        if (iwlm->state == IWLM_STATE_FW_LOADED)
-            iwlm->cmd_result = do_scan();
+        if (mt->state == MT_STATE_FW_LOADED)
+            mt->cmd_result = do_scan();
         else
-            iwlm->cmd_result = scan_ready ? 0 : -1;
+            mt->cmd_result = scan_ready ? 0 : -1;
         return;
     }
     if (cmd == WLAN_CMD_CONNECT) {
         if (!ssid[0] || !pass[0]) {
-            iwlm->cmd_result = -1;
+            mt->cmd_result = -1;
             return;
         }
         manual_connect = true;
-        iwlm->cmd_result = do_connect(ssid, pass);
-        if (iwlm->cmd_result == 0) {
-            /* persist the manual choice (passwd or 64-hex pmk) */
+        mt->cmd_result = do_connect(ssid, pass);
+        if (mt->cmd_result == 0) {
             config_save_network(ssid, pass);
             next_auto_ms = kernel_tic_ms(0) + AUTO_RETRY_MS;
         }
@@ -226,15 +223,96 @@ static void run_pending_cmd(void)
     }
 }
 
+static u8 hold_frame[1600];
+static int hold_len;
+
+static void drain_txq(void)
+{
+    u8 frame[1600];
+    int n = 0;
+
+    if (mt->state != MT_STATE_CONNECTED || !txq)
+        return;
+    if (hold_len) {
+        if (mt_data_tx(mt, hold_frame, (u32)hold_len) < 0)
+            return;
+        hold_len = 0;
+    }
+    while (n < 32 && queue_buffer_check(txq) > 0) {
+        int len = queue_buffer_pop(txq, frame, sizeof(frame));
+        if (len <= 0)
+            break;
+        if (mt_data_tx(mt, frame, (u32)len) < 0) {
+            memcpy(hold_frame, frame, (u32)len);
+            hold_len = len;
+            break;
+        }
+        n++;
+    }
+}
+
 static void *wlan_worker(void *p)
 {
+    uint32_t last_flush = 0, last_rx_seq = 0;
+    int idle_loops = 0;
+    int prev_state = 0;
     (void)p;
     while (1) {
-        iwlm_trans_rx_poll(iwlm);
+        int active, rx_cnt, tx_depth, tx_before;
+        int was_connected;
+        mt_mcu_poll_events(mt);
+        mt_data_poll(mt);
+        tx_before = txq ? queue_buffer_check(txq) : 0;
+        drain_txq();
         run_pending_cmd();
         if (!manual_connect)
             auto_connect_step();
-        usleep(1000);
+        if (log_path) {
+            uint32_t now = kernel_tic_ms(0);
+            if ((int32_t)(now - last_flush) >= 500) {
+                last_flush = now;
+                brcm_log_flush();
+            }
+        }
+        rx_cnt = mt_data_rx_pending();
+        tx_depth = txq ? queue_buffer_check(txq) : 0;
+        if (mt->rx_seq != last_rx_seq) {
+            last_rx_seq = mt->rx_seq;
+            {
+                static int wdbg;
+                if (wdbg < 40) {
+                    wdbg++;
+                    brcm_log("wland: wake RD t=%u seq=%u\n",
+                             (unsigned)kernel_tic_ms(0),
+                             (unsigned)mt->rx_seq);
+                }
+            }
+            if (wdev)
+                vfs_wakeup(wdev->mnt_info.node, VFS_EVT_RD);
+        }
+        was_connected = prev_state == MT_STATE_CONNECTED;
+        if (wdev && mt->state == MT_STATE_CONNECTED && !was_connected)
+            vfs_wakeup(wdev->mnt_info.node, VFS_EVT_WR);
+        if (wdev && tx_before >= TXQ_FRAMES - 8 && tx_depth < TXQ_FRAMES - 8)
+            vfs_wakeup(wdev->mnt_info.node, VFS_EVT_WR);
+        prev_state = (int)mt->state;
+        active = hold_len || tx_depth > 0 || rx_cnt > 0;
+        if (mt->state == MT_STATE_CONNECTED) {
+            if (active) {
+                idle_loops = 0;
+                usleep(50);
+            } else if (idle_loops < 10) {
+                idle_loops++;
+                usleep(50);
+            } else {
+                usleep(400);
+            }
+        } else if (mt->state == MT_STATE_FW_LOADED &&
+                mt->pending_cmd == WLAN_CMD_NONE) {
+            usleep(10000);
+        } else {
+            usleep(1000);
+        }
     }
     return NULL;
 }
@@ -244,28 +322,62 @@ static void *wlan_worker(void *p)
 static int net_read(vdevice_t *dev, int fd, int from_pid, fsinfo_t *node,
                     void *buf, int size, off_t offset, void *p)
 {
-    (void)dev; (void)fd; (void)from_pid; (void)node; (void)offset; (void)p;
-
-    int len = iwlm_data_rx_pop(buf, size);
-    return len > 0 ? len : VFS_ERR_RETRY;
+    (void)dev; (void)fd; (void)from_pid; (void)node; (void)p;
+    if (offset == NETDEV_RX_BATCH_OFFSET) {
+        u8 *out = (u8 *)buf;
+        int total = 0, frames = 0;
+        static int bdbg;
+        while (frames < (int)NETDEV_RX_BATCH_FRAMES && total + 2 <= size) {
+            u8 frame[1600];
+            int len = mt_data_rx_pop(frame, sizeof(frame));
+            if (len <= 0)
+                break;
+            if (total + 2 + len > size)
+                break;
+            out[total] = (u8)len;
+            out[total + 1] = (u8)(len >> 8);
+            memcpy(out + total + 2, frame, (size_t)len);
+            total += 2 + len;
+            frames++;
+        }
+        if (total > 0 && bdbg < 40) {
+            bdbg++;
+            brcm_log("wland: batch read t=%u frames=%d bytes=%d\n",
+                     (unsigned)kernel_tic_ms(0), frames, total);
+        }
+        return total > 0 ? total : VFS_ERR_RETRY;
+    }
+    {
+        int len = mt_data_rx_pop(buf, size);
+        return len > 0 ? len : VFS_ERR_RETRY;
+    }
 }
 
 static int net_write(vdevice_t *dev, int fd, int from_pid, fsinfo_t *node,
                      const void *buf, int size, off_t offset, void *p)
 {
-    (void)dev; (void)fd; (void)from_pid; (void)node; (void)offset; (void)p;
-
-    if (iwlm->state != IWLM_STATE_CONNECTED)
-        return VFS_ERR_RETRY;
-
-    /* ether_tap batched framing: [u16 len][frame] entries */
     const u8 *in = (const u8 *)buf;
     int off = 0;
+    (void)dev; (void)fd; (void)from_pid; (void)node; (void)offset; (void)p;
+
+    {
+        static int wcnt;
+        if (wcnt < 12) {
+            wcnt++;
+            int fl = size >= 2 ? (in[0] | (in[1] << 8)) : 0;
+            brcm_log("wland: net_write size=%d first_len=%d state=%d txq=%d\n",
+                     size, fl, (int)mt->state, txq ? queue_buffer_check(txq) : -1);
+        }
+    }
+    if (mt->state != MT_STATE_CONNECTED || !txq)
+        return VFS_ERR_RETRY;
     while (off + 2 <= size) {
         int flen = in[off] | (in[off + 1] << 8);
-        if (flen == 0 || off + 2 + flen > size)
-            break;                  /* malformed: report what we took */
-        if (iwlm_data_tx(iwlm, in + off + 2, flen) <= 0)
+        if (flen <= 0 || flen > 1514 || off + 2 + flen > size)
+            break;
+        if (queue_buffer_check(txq) >= TXQ_FRAMES - 8)
+            break;
+        if (queue_buffer_push(txq, (u8 *)in + off + 2, flen) != flen)
             break;
         off += 2 + flen;
     }
@@ -278,16 +390,29 @@ static int net_dcntl(vdevice_t *dev, int from_pid, int cmd, proto_t *in,
     (void)dev; (void)from_pid; (void)in; (void)p;
 
     switch (cmd) {
-    case 0:                         /* mac address */
-        if (iwlm->state < IWLM_STATE_FW_LOADED)
+    case 0:
+        if (mt->state < MT_STATE_FW_LOADED)
             return VFS_ERR_RETRY;
-        PF->add(ret, iwlm->mac, 6);
+        PF->add(ret, mt->mac, 6);
         break;
-    case 1:                         /* rx frames pending */
-        PF->addi(ret, iwlm_data_rx_pending());
+    case 1:
+        PF->addi(ret, mt_data_rx_pending());
         break;
-    case 2:                         /* wlan state */
-        PF->addi(ret, (int)iwlm->state);
+    case 2:
+        PF->addi(ret, (int)mt->state);
+        break;
+    case NETDEV_LINK_QUERY:
+        PF->addi(ret, link_gen);
+        break;
+    case NETDEV_RX_BATCH_QUERY:
+        {
+            static int qdbg;
+            if (qdbg < 1) {
+                qdbg++;
+                brcm_log("wland: rx batch query from %d\n", from_pid);
+            }
+        }
+        PF->addi(ret, NETDEV_RX_BATCH_V1);
         break;
     default:
         break;
@@ -301,9 +426,10 @@ static uint32_t net_check_poll_events(vdevice_t *dev, int fd, int from_pid,
     (void)dev; (void)fd; (void)from_pid; (void)node; (void)p;
     uint32_t events = 0;
 
-    if (iwlm_data_rx_pending() > 0)
+    if (mt_data_rx_pending() > 0)
         events |= VFS_EVT_RD;
-    if (iwlm->state == IWLM_STATE_CONNECTED)
+    if (mt->state == MT_STATE_CONNECTED && txq &&
+        queue_buffer_check(txq) < TXQ_FRAMES - 16)
         events |= VFS_EVT_WR;
     return events;
 }
@@ -320,18 +446,17 @@ static char *state_json(void)
 
     if (!obj)
         return NULL;
-
     pthread_mutex_lock(&cmd_mutex);
     memcpy(ssid, cur_ssid, sizeof(ssid));
     pthread_mutex_unlock(&cmd_mutex);
 
-    if (iwlm->state >= IWLM_STATE_FW_LOADED)
-        fmt_mac(iwlm->mac, mac, sizeof(mac));
-    if (iwlm->state >= IWLM_STATE_AUTHENTICATING) {
-        fmt_mac(iwlm->cur_ap.bssid, bssid, sizeof(bssid));
-        channel = iwlm->cur_ap.channel;
-        rssi = iwlm->cur_ap.rssi;
-        ap_security(&iwlm->cur_ap, auth, cipher);
+    if (mt->state >= MT_STATE_FW_LOADED)
+        fmt_mac(mt->mac, mac, sizeof(mac));
+    if (mt->state >= MT_STATE_AUTH) {
+        fmt_mac(mt->cur_ap.bssid, bssid, sizeof(bssid));
+        channel = mt->cur_ap.channel;
+        rssi = mt->cur_ap.rssi;
+        ap_security(&mt->cur_ap, auth, cipher);
     }
 
     json_var_add(obj, "state", json_var_new_str(state_name()));
@@ -368,8 +493,8 @@ static char *list_json(void)
     memcpy(ssid, cur_ssid, sizeof(ssid));
     pthread_mutex_unlock(&cmd_mutex);
 
-    for (i = 0; i < iwlm->n_aps; i++) {
-        struct iwlm_ap_info *ap = &iwlm->aps[i];
+    for (i = 0; i < mt->n_aps; i++) {
+        struct mt_ap_info *ap = &mt->aps[i];
         json_var_t *item;
         char bssid[18], auth[32], cipher[24];
 
@@ -379,8 +504,7 @@ static char *list_json(void)
         ap_security(ap, auth, cipher);
         item = json_var_new_obj(NULL, NULL);
         json_var_add(item, "id", json_var_new_int(i));
-        json_var_add(item, "ssid",
-                     json_var_new_str((const char *)ap->ssid));
+        json_var_add(item, "ssid", json_var_new_str((const char *)ap->ssid));
         json_var_add(item, "selected",
                      json_var_new_bool(ssid[0] &&
                          !strcmp((const char *)ap->ssid, ssid)));
@@ -400,20 +524,19 @@ static char *list_json(void)
 static char *enqueue_cmd(int cmd, const char *ssid, const char *pass)
 {
     char *ret = (char *)malloc(128);
-
     if (!ret)
         return NULL;
     pthread_mutex_lock(&cmd_mutex);
-    if (iwlm->pending_cmd != WLAN_CMD_NONE) {
+    if (mt->pending_cmd != WLAN_CMD_NONE) {
         pthread_mutex_unlock(&cmd_mutex);
         snprintf(ret, 128, "busy: command in flight");
         return ret;
     }
     if (ssid)
-        snprintf(iwlm->cmd_ssid, sizeof(iwlm->cmd_ssid), "%s", ssid);
+        snprintf(mt->cmd_ssid, sizeof(mt->cmd_ssid), "%s", ssid);
     if (pass)
-        snprintf(iwlm->cmd_pass, sizeof(iwlm->cmd_pass), "%s", pass);
-    iwlm->pending_cmd = cmd;
+        snprintf(mt->cmd_pass, sizeof(mt->cmd_pass), "%s", pass);
+    mt->pending_cmd = cmd;
     pthread_mutex_unlock(&cmd_mutex);
     snprintf(ret, 128, cmd == WLAN_CMD_SCAN ? "scan started"
                                             : "connect started: %s",
@@ -424,8 +547,8 @@ static char *enqueue_cmd(int cmd, const char *ssid, const char *pass)
 static char *net_dev_cmd(vdevice_t *dev, int from_pid, int argc, char **argv,
                          void *p)
 {
-    (void)dev; (void)from_pid; (void)p;
     char *ret;
+    (void)dev; (void)from_pid; (void)p;
 
     if (argc <= 0 || !argv || !argv[0])
         return NULL;
@@ -473,67 +596,165 @@ static char *net_dev_cmd(vdevice_t *dev, int from_pid, int argc, char **argv,
 
 /* ---------------- bring-up ---------------- */
 
-static int net_mounted(vdevice_t *dev, ewokos_addr_t node, void *p)
+static int wlan_bringup(void)
 {
-    (void)dev; (void)node; (void)p;
     int ret;
 
-    ret = iwlm_pcie_probe(iwlm);
+    memset(mt, 0, sizeof(*mt));
+    ret = mt_core_probe(mt);
     if (ret) {
-        slog("iwlm: no supported Intel WLAN device (%d)\n", ret);
-        init_error = ret;
+        brcm_log("wland: mt7925 not found / probe failed (%d)\n", ret);
+        return ret;
+    }
+    ret = mt_mcu_init_hw(mt);
+    if (ret) {
+        brcm_log("wland: mcu init failed %d\n", ret);
+        return ret;
+    }
+    ret = mt_mac_init(mt);
+    if (ret) {
+        brcm_log("wland: mac init failed %d\n", ret);
+        return ret;
+    }
+    mt_mcu_fw_log_2_host(mt, 0);
+    mt_mcu_set_channel_domain(mt);
+    mt_mcu_set_rts_thresh(mt, 0x92b);
+    mt_mcu_set_rxfilter(mt, 0x80000000u, 0, 0);
+    ret = mt_mcu_dev_add(mt);
+    if (ret) {
+        brcm_log("wland: dev add failed %d\n", ret);
+        return ret;
+    }
+    ret = mt_mcu_set_deep_sleep(mt, false);
+    brcm_log("wland: keepfullpwr ret=%d\n", ret);
+    if (mt_data_init(mt)) {
+        brcm_log("wland: data init failed\n");
         return -1;
     }
-    slog("iwlm: %s (%02x:%02x.%x) hw rev %x rf %x\n", iwlm->cfg->name,
-         iwlm->bus, iwlm->slot, iwlm->fn, iwlm->hw_rev, iwlm->hw_rf_id);
+    txq = queue_buffer_alloc(TXQ_FRAMES, 1600);
+    if (!txq) {
+        brcm_log("wland: txq alloc failed\n");
+        return -1;
+    }
+    mt->state = MT_STATE_FW_LOADED;
+    return 0;
+}
 
-    ret = iwlm_fw_find_and_load(iwlm, WLAN_FW_DIR);
-    if (ret) {
-        slog("iwlm: firmware load failed %d\n", ret);
-        init_error = ret;
-        return -1;
-    }
-    ret = iwlm_trans_start_fw(iwlm);
-    if (ret) {
-        slog("iwlm: firmware start failed %d\n", ret);
-        init_error = ret;
-        return -1;
-    }
-    ret = iwlm_mvm_up(iwlm);
-    if (ret) {
-        slog("iwlm: mvm up failed %d\n", ret);
-        init_error = ret;
-        return -1;
-    }
-    ret = iwlm_data_init(iwlm);
-    if (ret) {
-        init_error = ret;
-        return -1;
-    }
+static int net_mounted(vdevice_t *dev, ewokos_addr_t node, void *p)
+{
+    int ret;
+    (void)node; (void)p;
+    wdev = dev;
 
-    config_init(NULL);              /* /etc/wlan/network.json */
-    iwlm->pending_cmd = WLAN_CMD_NONE;
-    next_auto_ms = kernel_tic_ms(0);    /* auto-connect right away */
-
-    ret = pthread_create(&worker_tid, NULL, wlan_worker, NULL);
+    ret = wlan_bringup();
     if (ret) {
-        slog("iwlm: pthread_create failed %d\n", ret);
-        init_error = -ret;
+        slog("wland: bring-up failed (%d)\n", ret);
+        init_error = ret;
+        brcm_log_flush();
+        return -1;
+    }
+    slog("wland: mt7925 ready %02x:%02x:%02x:%02x:%02x:%02x\n",
+         mt->mac[0], mt->mac[1], mt->mac[2], mt->mac[3], mt->mac[4], mt->mac[5]);
+
+    config_init(NULL);
+    mt->pending_cmd = WLAN_CMD_NONE;
+    next_auto_ms = kernel_tic_ms(0);
+    if (pthread_create(&worker_tid, NULL, wlan_worker, NULL) != 0) {
+        init_error = -1;
         return -1;
     }
     worker_started = true;
     return 0;
 }
 
+/* ---------------- selftest path ---------------- */
+
+static void dump_log_file(void)
+{
+    brcm_log_set_file("/mt7925-direct.log");
+    brcm_log_flush();
+}
+
+static void dump_aps(void)
+{
+    int i;
+    for (i = 0; i < mt->n_aps; i++) {
+        struct mt_ap_info *ap = &mt->aps[i];
+        if (!ap->ssid_len)
+            continue;
+        brcm_log("mt: ap %02x:%02x:%02x:%02x:%02x:%02x ssid=%s ch=%u b=%u rssi=%d rsn=%d akm=%u pair=%u ht=%d vht=%d bw=%u ctr=%u rates=%04x basic=%04x\n",
+                 ap->bssid[0], ap->bssid[1], ap->bssid[2],
+                 ap->bssid[3], ap->bssid[4], ap->bssid[5],
+                 (const char *)ap->ssid, (unsigned)ap->channel,
+                 (unsigned)ap->band, ap->rssi, ap->has_rsn ? 1 : 0,
+                 (unsigned)ap->rsn_akm, (unsigned)ap->rsn_pairwise,
+                 ap->ht_supported ? 1 : 0, ap->vht_supported ? 1 : 0,
+                 (unsigned)ap->bw, (unsigned)ap->center_chan,
+                 (unsigned)ap->supp_rates, (unsigned)ap->basic_rates);
+    }
+}
+
+static int selftest(void)
+{
+    int ret, idx;
+
+    log_init();
+    brcm_log_set_file("/mt7925-direct.log");
+    ret = wlan_bringup();
+    brcm_log("mt: selftest bringup=%d\n", ret);
+    if (ret) {
+        dump_log_file();
+        return ret;
+    }
+    mt_mcu_fw_log_2_host(mt, 0);
+
+    ret = mt_mlme_scan_start(mt);
+    brcm_log("mt: selftest scan=%d aps=%d\n", ret, mt->n_aps);
+    dump_aps();
+
+    config_init(NULL);
+    if (config_get_ssid(0)) {
+        const char *ssid = config_get_ssid(0);
+        const char *cred = config_get_pmk(0);
+        if (!cred)
+            cred = config_get_passwd(0);
+        brcm_log("mt: connect test ssid=%s\n", ssid);
+        ret = mt_mlme_connect(mt, ssid, cred);
+        brcm_log("mt: selftest connect=%d state=%d\n", ret, (int)mt->state);
+        if (mt->state == MT_STATE_CONNECTED) {
+            int i;
+            for (i = 0; i < 1000; i++) {
+                mt_mcu_poll_events(mt);
+                mt_data_poll(mt);
+                usleep(1000);
+            }
+            brcm_log("mt: post-connect rx_pending=%d\n", mt_data_rx_pending());
+        }
+    }
+    idx = 0;
+    (void)idx;
+    dump_log_file();
+    mt_wfsys_reset(mt);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     vdevice_t dev;
+    const char *mnt_point;
+    int i;
 
     log_init();
+    if (argc > 1 && strcmp(argv[1], "--selftest") == 0)
+        return selftest();
+
+    mnt_point = argc > 1 ? argv[1] : "/dev/wl0";
+    if (argc > 2) {
+        log_path = argv[2];
+        brcm_log_set_file(log_path);
+    }
     memset(&dev, 0, sizeof(dev));
     strcpy(dev.desc, "wlan");
-
-    const char *mnt_point = argc > 1 ? argv[1] : "/dev/wl0";
     dev.mounted = net_mounted;
     dev.read = net_read;
     dev.write = net_write;
@@ -541,5 +762,6 @@ int main(int argc, char **argv)
     dev.check_poll_events = net_check_poll_events;
     dev.cmd = net_dev_cmd;
     device_run(&dev, mnt_point, FS_TYPE_CHAR, 0666, false);
+    for (i = 0; i < 1; i++) { }
     return 0;
 }

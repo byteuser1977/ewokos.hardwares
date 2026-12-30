@@ -1410,14 +1410,14 @@ static int do_modeset(uint32_t hDisp) {
     uint64_t ldr = (uint64_t)bw * 27000000ULL;   /* lane data rate, bytes/s */
 
     /* SST watermark (dp_watermark.cpp isModePossibleSST, no DSC/audio). */
-    uint64_t PF = 100000, ratio = (uint64_t)m.pclk * 24U * PF / (8ULL * ldr * lanes);
-    uint64_t wmF = ratio * 64U * (PF - ratio) / PF;
-    uint32_t wm = (g_wm_incr ? 8U : 2U) + (uint32_t)((2U * (24U * PF / (8U * lanes)) + wmF) / PF);
+    uint64_t prec = 100000, ratio = (uint64_t)m.pclk * 24U * prec / (8ULL * ldr * lanes);
+    uint64_t wmF = ratio * 64U * (prec - ratio) / prec;
+    uint32_t wm = (g_wm_incr ? 8U : 2U) + (uint32_t)((2U * (24U * prec / (8U * lanes)) + wmF) / prec);
     uint32_t wmMin = g_wm_incr ? 22U : 20U;
     if (wm < wmMin) wm = wmMin;
     uint32_t blankBits = 3U * 8U * lanes + (ef ? 3U * 8U * lanes : 0U) + 3U * 8U * 4U;
     if (m.hact % lanes) blankBits += (lanes - m.hact % lanes) * 24U;
-    uint32_t minHBlank = (uint32_t)((uint64_t)blankBits * PF / (8U * lanes) * m.pclk / ldr / PF) + 12U;
+    uint32_t minHBlank = (uint32_t)((uint64_t)blankBits * prec / (8U * lanes) * m.pclk / ldr / prec) + 12U;
     int32_t hbs = (int32_t)((uint64_t)(htot - m.hact - minHBlank) * ldr / m.pclk) - 4 -
             (lanes == 1U ? 9 : lanes == 2U ? 6 : 3);
     int32_t vbs = (int32_t)((uint64_t)(m.hact - 40U) * ldr / m.pclk) - 1 -

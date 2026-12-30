@@ -951,6 +951,29 @@ static int cs35_init_one(uint8_t addr) {
 
 static int _state;
 static int _mute_state = -1;
+#define CS35_MAX_AMPS 2
+static uint8_t _amp_addrs[CS35_MAX_AMPS];
+static uint32_t _amp_count;
+
+static int cs35_probe_addr(uint8_t addr) {
+    int oldq = _quiet;
+    _quiet = 1;
+    int ok = 0;
+    for(int i = 0; i < 5 && !ok; i++) {
+        uint32_t devid = 0, revid = 0;
+        if(i2c_read_reg(addr, 0x00000000u, &devid) == 0 &&
+                i2c_read_reg(addr, 0x00000004u, &revid) == 0 &&
+                ((devid & 0xffffffu) == 0x35a40u ||
+                 (devid & 0xffffffu) == 0x35b40u)) {
+            ok = 1;
+            break;
+        }
+        usleep(1000);
+    }
+    _quiet = oldq;
+    return ok;
+}
+
 int bsp_cs35l41_init(void) {
     if(_state > 0)
         return 0;
@@ -980,27 +1003,27 @@ int bsp_cs35l41_init(void) {
         slog("cs35l41: i2c init failed\n");
         return -1;
     }
-    static const uint8_t addrs[] = {0x40, 0x41};
-    for(uint32_t i = 0; i < 2; i++) {
-        uint32_t devid = 0, revid = 0;
-        if(cs35_read_retry(addrs[i], 0x00000000u, &devid) != 0 ||
-                cs35_read_retry(addrs[i], 0x00000004u, &revid) != 0 ||
-                ((devid & 0xffffffu) != 0x35a40u &&
-                 (devid & 0xffffffu) != 0x35b40u)) {
-            slog("cs35l41: amp%u probe failed devid=%08x\n",
-                    i, (unsigned)devid);
-            return -1;
-        }
+    _amp_count = 0;
+    for(uint8_t addr = 0x40; addr <= 0x47 && _amp_count < CS35_MAX_AMPS; addr++) {
+        if(!cs35_probe_addr(addr))
+            continue;
+        _amp_addrs[_amp_count++] = addr;
     }
-    for(uint32_t i = 0; i < 2; i++) {
-        if(cs35_init_one(addrs[i]) != 0) {
+    if(_amp_count != CS35_MAX_AMPS) {
+        slog("cs35l41: found %u amp(s) in 0x40..0x47, expected %u\n",
+                (unsigned)_amp_count, (unsigned)CS35_MAX_AMPS);
+        return -1;
+    }
+    for(uint32_t i = 0; i < _amp_count; i++) {
+        if(cs35_init_one(_amp_addrs[i]) != 0) {
             slog("cs35l41: amp%u init failed\n", i);
             return -1;
         }
     }
     _state = 1;
     _mute_state = 0;
-    slog("cs35l41: initialized 2 amps at 0x40/0x41\n");
+    slog("cs35l41: initialized %u amps at 0x%02x/0x%02x\n",
+            (unsigned)_amp_count, _amp_addrs[0], _amp_addrs[1]);
     return 0;
 }
 
@@ -1010,20 +1033,19 @@ int bsp_cs35l41_set_mute(int mute) {
     int want = mute ? 1 : 0;
     if(_mute_state == want)
         return 0;
-    static const uint8_t addrs[] = {0x40, 0x41};
     if(mute) {
-        for(uint32_t i = 0; i < 2; i++) {
-            i2c_write_reg(addrs[i], CS35_AMP_GAIN, 0x00000000u);
-            i2c_write_reg(addrs[i], CS35_AMP_DVOL, 0x0000a678u);
-            if(_dsp_count > 0 && cs35_dsp_mailbox(addrs[i], 1u, 1u) != 0)
-                slog("cs35l41: dsp %02x pause timeout\n", addrs[i]);
+        for(uint32_t i = 0; i < _amp_count; i++) {
+            i2c_write_reg(_amp_addrs[i], CS35_AMP_GAIN, 0x00000000u);
+            i2c_write_reg(_amp_addrs[i], CS35_AMP_DVOL, 0x0000a678u);
+            if(_dsp_count > 0 && cs35_dsp_mailbox(_amp_addrs[i], 1u, 1u) != 0)
+                slog("cs35l41: dsp %02x pause timeout\n", _amp_addrs[i]);
         }
     } else {
-        for(uint32_t i = 0; i < 2; i++) {
-            i2c_write_reg(addrs[i], CS35_AMP_DVOL, 0x00008000u);
-            i2c_write_reg(addrs[i], CS35_AMP_GAIN, 0x00000084u);
-            if(_dsp_count > 0 && cs35_dsp_mailbox(addrs[i], 2u, 0u) != 0)
-                slog("cs35l41: dsp %02x resume timeout\n", addrs[i]);
+        for(uint32_t i = 0; i < _amp_count; i++) {
+            i2c_write_reg(_amp_addrs[i], CS35_AMP_DVOL, 0x00008000u);
+            i2c_write_reg(_amp_addrs[i], CS35_AMP_GAIN, 0x00000084u);
+            if(_dsp_count > 0 && cs35_dsp_mailbox(_amp_addrs[i], 2u, 0u) != 0)
+                slog("cs35l41: dsp %02x resume timeout\n", _amp_addrs[i]);
         }
     }
     _mute_state = want;

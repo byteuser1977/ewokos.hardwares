@@ -86,6 +86,17 @@ static void r8125_copy(uint8_t *dst, const uint8_t *src, uint32_t bytes) {
 #define CONFIG5         0x56
 #define PHYAR           0x60
 #define PHY_STATUS      0x6c
+/* RTL8168/8125 PHYstatus layout (see the rtl8169-derived drivers): bit1 is
+ * link, bit0 is full duplex, bit4/3/2 select 1000/100/10 Mbps.  The low
+ * nibble is NOT a link flag: bit0 stays set on a down link that negotiated
+ * full duplex capability, which made the old (st & 1) check miss link
+ * transitions and report speed=? on a live link. */
+#define PHY_STATUS_LINK     0x02u
+#define PHY_STATUS_FULLDUP  0x01u
+#define PHY_STATUS_2500     0x20u
+#define PHY_STATUS_1000     0x10u
+#define PHY_STATUS_100      0x08u
+#define PHY_STATUS_10       0x04u
 #define RX_MAX_SIZE     0xda
 #define CPLUS_CMD       0xe0
 #define INTR_MITIGATE   0xe2
@@ -140,14 +151,14 @@ static void r8125_copy(uint8_t *dst, const uint8_t *src, uint32_t bytes) {
 
 
 #define TX_RING         128
-#define RX_RING         128
+#define RX_RING         256
 /* Match Linux r8169's 16K RX buffers / RxMaxSize: this chip dislikes a low
  * RxMaxSize ("Low hurts. Let's disable the filtering"), and 0x3fff is the
  * largest size encodable in the descriptor length field. */
 #define RX_BUF_SIZE     16384
 #define RX_DESC_BUFSZ   (RX_BUF_SIZE - 1)
 #define TX_BUF_SIZE     2048
-#define RXQ_SLOTS       128
+#define RXQ_SLOTS       256
 #define RX_MAX_FRAME    1514
 
 /* DMA layout: both descriptor rings, then the TX buffers, then the RX buffers.
@@ -498,12 +509,47 @@ static int fw_phy_read(int reg) { return phy_read(reg); }
 /* Link state is only visible through a register read, and the bring-up lines
  * go to /dev/log via R8125_LOG (see the macro above). */
 static int _last_link = -1;
+static uint32_t _link_gen;
 
 static void r8125_report_link(const char *tag) {
     uint32_t st = rd8(PHY_STATUS);
+    _ocp_base = OCP_STD_PHY_BASE;
     int bmsr = phy_read(1);
-    R8125_LOG("r8125: %s PHYstatus=%02x bmsr=%04x link=%d\n",
-         tag, (unsigned)st, (unsigned)(bmsr & 0xffff), (bmsr & 0x4) ? 1 : 0);
+    bmsr = phy_read(1);                /* read twice: BMSR link is latch-low */
+    int lpa = phy_read(5);
+    int stat1000 = phy_read(10);
+    int link = (st & PHY_STATUS_LINK) ? 1 : 0;
+    int speed = 0;
+    const char *duplex = (st & PHY_STATUS_FULLDUP) ? "full" : "half";
+
+    /* PHYstatus is the vendor link-status register Linux uses for the same
+     * chip; decode speed there first, then fall back to the standard MII
+     * result registers when the vendor bits are unavailable. */
+    if (st & PHY_STATUS_2500) speed = 2500;
+    else if (st & PHY_STATUS_1000) speed = 1000;
+    else if (st & PHY_STATUS_100) speed = 100;
+    else if (st & PHY_STATUS_10) speed = 10;
+    if (link && speed == 0) {
+        if (stat1000 & 0x0800) { speed = 1000; duplex = "full"; }
+        else if (stat1000 & 0x0400) { speed = 1000; duplex = "half"; }
+        else if (lpa & 0x0100) { speed = 100; duplex = "full"; }
+        else if (lpa & 0x0080) { speed = 100; duplex = "half"; }
+        else if (lpa & 0x0040) { speed = 10; duplex = "full"; }
+        else if (lpa & 0x0020) { speed = 10; duplex = "half"; }
+    }
+    if (link && speed > 0) {
+        R8125_LOG("r8125: %s PHYstatus=%02x bmsr=%04x lpa=%04x stat1000=%04x link=%d speed=%d%s\n",
+             tag, (unsigned)st, (unsigned)(bmsr & 0xffff),
+             (unsigned)(lpa & 0xffff), (unsigned)(stat1000 & 0xffff), link,
+             speed, duplex);
+    } else {
+        R8125_LOG("r8125: %s PHYstatus=%02x bmsr=%04x lpa=%04x stat1000=%04x link=%d speed=?\n",
+             tag, (unsigned)st, (unsigned)(bmsr & 0xffff),
+             (unsigned)(lpa & 0xffff), (unsigned)(stat1000 & 0xffff), link);
+    }
+    if(link && _last_link != 1)
+        _link_gen++;
+    _last_link = link;
 }
 
 static int fw_mcu_write(int reg, int val) {
@@ -1088,6 +1134,10 @@ int r8125_read_mac(uint8_t mac[6]) {
     return 0;
 }
 
+uint32_t r8125_link_gen(void) {
+    return _present ? _link_gen : 0;
+}
+
 void r8125_poll(void) {
     int budget = RX_RING;
     if (!_present) return;
@@ -1102,9 +1152,8 @@ void r8125_poll(void) {
     _poll_seq++;
 
     {
-        int link = (rd8(PHY_STATUS) & 0x01) ? 1 : 0;
+        int link = (rd8(PHY_STATUS) & PHY_STATUS_LINK) ? 1 : 0;
         if (link != _last_link) {
-            _last_link = link;
             r8125_report_link(link ? "link up" : "link down");
         }
     }

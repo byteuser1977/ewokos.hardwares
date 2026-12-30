@@ -146,9 +146,13 @@
 /* PCIe controller BPMP resource IDs (tegra234 clock/reset/powergate dt). */
 /* C1 (M.2 Key-E WiFi, pcie@14100000) */
 #define ORIN_C1_CLK_CORE        221u  /* PEX0_C1_CORE */
-#define ORIN_C1_CLK_MONITOR     230u
-#define ORIN_C1_RESET_CORE      117u
-#define ORIN_C1_RESET_APB       121u
+#define ORIN_C1_CLK_MONITOR     230u  /* PEX0_C1_CORE_M */
+#define ORIN_C1_RESET_CORE      117u  /* TEGRA234_RESET_PEX0_CORE_1 */
+/* 122, not 121: the PEX0 APB resets are numbered from 121 = CORE_0_APB, so
+ * 121 holds controller C0 in reset.  Deasserting it left C1's APB blocked and
+ * every appl register read returned a bus error (EL3 RAS "Error response from
+ * slave" at 0x141000d0) instead of answering. */
+#define ORIN_C1_RESET_APB       122u  /* TEGRA234_RESET_PEX0_CORE_1_APB */
 #define ORIN_C1_PG              9u    /* PCIEX1A */
 /* C7 (second M.2 Key-M slot, x2, pcie@141e0000) */
 #define ORIN_C7_CLK_CORE        171u  /* PEX2_C7_CORE */

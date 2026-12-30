@@ -39,6 +39,11 @@ typedef struct {
 
 /* Returns 0 on link up. */
 int bsp_pcie_cold_own(int ctl);
+/* Reuse the firmware's controller state instead of re-bringing it up: maps
+ * the register windows and checks the trained link, then re-programs only
+ * the MEM outbound iATU region.  Returns 0 when config space and BAR
+ * accesses are usable, so the caller can skip the BPMP power-cycle. */
+int bsp_pcie_inherit(int ctl);
 /* Root port + endpoint link speed/width, for diagnostics. */
 void bsp_pcie_link_info(void);
 /* Returns 0 and fills *out when a function with this vendor/device is

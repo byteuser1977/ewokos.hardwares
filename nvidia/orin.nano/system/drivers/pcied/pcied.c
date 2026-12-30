@@ -1,17 +1,20 @@
 /*
  * Orin Nano PCIe host-bus owner (C1 / M.2 Key-E).
  *
- * Cold-owns the C1 root complex through BPMP (power/clock/reset) + P2U +
- * LTSSM, then enumerates the endpoint and publishes an immutable snapshot on
- * /dev/pcie0.  This exercises the full PCIe foundation for the WiFi slot and
- * reports whether a card is present:
+ * Cold-owns the C1 root complex through BPMP (power/clock/reset) + LTSSM, then
+ * enumerates the endpoint and publishes an immutable snapshot on /dev/pcie0:
  *   - original devkit: Key-E empty -> link training times out (expected).
- *   - Orin Nano Super: RTL8822CE (10ec:c822) populated -> link up + BAR.
+ *   - Orin Nano Super: RTL8822CE (10ec:c822) populated -> link up + BAR2.
  *
- * The RTL8822CE is a softmac device needing an 802.11 stack EwokOS does not
- * have, so this owner only enumerates it; there is no WiFi data path yet.
- * Ethernet (C8) is owned independently by the net driver (inherit-UEFI with
- * a cold-own fallback), so this service deliberately does not touch C8.
+ * The RTL8822CE endpoint driver (/drivers/orin.nano/wland, and the
+ * wifiprobe stages) claims the controller the same way the RTL8168 driver
+ * claims C8, i.e. in-process; whoever runs first cold-owns the partition and
+ * whoever comes after inherits the trained link (bsp_pcie_inherit).  Nothing
+ * here has to be running for the WiFi driver to work, which is why this
+ * service stays out of the default boot profile.
+ *
+ * Ethernet (C8) is owned independently by the net driver, so this service
+ * deliberately does not touch C8.
  */
 #include <bsp/bsp_pcie.h>
 #include <ewoksys/klog.h>

@@ -32,7 +32,7 @@ CFLAGS += -I $(MAKEINC_DIR)/../include \
 # regardless of the -lgraph ... -lbsp link order.
 LIB_BSP_OBJS = $(ARCH)/src/bsp_sd.o $(ARCH)/src/bsp_fb.o $(ARCH)/src/bsp_gpio.o $(ARCH)/src/bsp_usb.o $(ARCH)/src/bsp_usbbt.o $(ARCH)/src/bsp_bt.o $(ARCH)/src/bsp_bootfs.o $(ARCH)/src/bsp_init.o $(ARCH)/src/uhci.o $(ARCH)/src/xhci.o \
 	$(ARCH)/src/nvme.o $(ARCH)/src/ahci.o $(ARCH)/src/bsp_eth.o $(ARCH)/src/bsp_r8125.o $(ARCH)/src/bsp_aqc113.o $(ARCH)/src/bsp_sdhci.o $(ARCH)/src/bsp_rtsx.o $(ARCH)/src/bsp_btmtk.o \
-	$(ARCH)/src/bsp_g2d.o $(SYS_DIR)/platform/$(ARCH)/src/g2d_arch.o $(ARCH)/src/bsp_g3d.o $(ARCH)/src/bsp_cl.o $(ARCH)/src/bsp_amdgpu.o $(ARCH)/src/bsp_amdgpu_gpu.o $(ARCH)/src/amdgpu_discovery.o $(ARCH)/src/bsp_amdxdna.o $(ARCH)/src/amdxdna_mailbox.o $(ARCH)/src/bsp_cs35l41.o
+	$(ARCH)/src/bsp_g2d.o $(SYS_DIR)/platform/$(ARCH)/src/g2d_arch.o $(ARCH)/src/bsp_g3d.o $(ARCH)/src/bsp_cl.o $(ARCH)/src/bsp_amdgpu.o $(ARCH)/src/bsp_amdgpu_gpu.o $(ARCH)/src/ac_vcn_av1.o $(ARCH)/src/ac_vcn_av1_parse.o $(ARCH)/src/amdgpu_discovery.o $(ARCH)/src/bsp_amdxdna.o $(ARCH)/src/amdxdna_mailbox.o $(ARCH)/src/bsp_cs35l41.o
 
 BSP = $(TARGET_DIR)/lib/libbsp.a
 

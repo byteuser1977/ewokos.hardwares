@@ -76,6 +76,12 @@ static uint32_t _esp_sectors = 0;
 static int _usb_pid = -1;
 static int _nvme_pid = -1;
 static int _nvme_force_pid = -1;
+/* Disk LBA size reported by BLK_INFO (512 on most boards, 4096 on Apple
+ * ANS2); the FAT32 layer works in the volume's own BPB sector size. */
+static uint32_t _nvme_lba_size = SECTOR_SIZE;
+/* BPB bytes_per_sector of the target volume (512 normally, 4096 on the
+ * macOS-formatted apple/m4 ESP); probed in find_esp. */
+static uint32_t _fat_sector_size = SECTOR_SIZE;
 /* -p <n>: use GPT partition n (1-based, any type) instead of the first
  * partition typed as ESP.  Needed where the loader payload lives on a
  * separate FAT32 BOOT partition (e.g. tw220: p1 ESP, p2 BOOT with /q8b/). */
@@ -113,33 +119,71 @@ static int usb_io(int write, int32_t sector, void* buf, uint32_t count) {
     return 0;
 }
 
-/* NVMe: the rootfs daemon (sdfsd -n) is the controller owner and serves
- * raw LBAs on its "/" node.  The FAT32 library works in 512-byte sectors,
- * so the disk's LBA size must be 512 (checked once in nvme_attach). */
-static int nvme_io(int write, int32_t sector, void* buf, uint32_t count) {
+/* Raw LBA transfer through the controller owner, chunked by the IPC cap. */
+static int nvme_blk_io(int write, uint64_t lba, void* buf, uint32_t nlbas) {
     uint8_t* p = buf;
-    if (sector < 0)
-        return -1;
-    while (count != 0) {
-        uint32_t n = count > SDFSD_BLK_MAX_LBAS ? SDFSD_BLK_MAX_LBAS : count;
+    while (nlbas != 0) {
+        uint32_t n = nlbas > SDFSD_BLK_MAX_LBAS ? SDFSD_BLK_MAX_LBAS : nlbas;
         proto_t in, out;
-        PF->init(&in)->addi64(&in, (int64_t)sector)->addi(&in, n);
-        if (write) PF->add(&in, p, n * SECTOR_SIZE);
+        PF->init(&in)->addi64(&in, (int64_t)lba)->addi(&in, n);
+        if (write) PF->add(&in, p, n * _nvme_lba_size);
         PF->init(&out);
         int ret = dev_cntl_by_pid(_nvme_pid,
                 write ? SDFSD_CMD_BLK_WRITE : SDFSD_CMD_BLK_READ, &in, &out);
         if (ret == 0 && !write) {
             int32_t len = 0;
             void* data = proto_read(&out, &len);
-            if (data == NULL || len != (int32_t)(n * SECTOR_SIZE)) ret = -1;
+            if (data == NULL || len != (int32_t)(n * _nvme_lba_size)) ret = -1;
             else memcpy(p, data, len);
         }
         PF->clear(&in);
         PF->clear(&out);
         if (ret != 0) return -1;
-        sector += n;
-        count -= n;
-        p += n * SECTOR_SIZE;
+        lba += n;
+        nlbas -= n;
+        p += n * _nvme_lba_size;
+    }
+    return 0;
+}
+
+/* NVMe: the rootfs daemon (sdfsd -n) is the controller owner and serves
+ * raw LBAs on its "/" node.  Translate sector indices of the given unit
+ * size onto the disk's LBA size; unaligned head/tail use a read-modify-
+ * write bounce (the ESP has no other writer). */
+static int nvme_io_sz(int write, int32_t sector, void* buf, uint32_t count,
+        uint32_t unit) {
+    uint32_t lba = _nvme_lba_size;
+    uint8_t bounce[4096];
+    if (sector < 0)
+        return -1;
+    if (lba < SECTOR_SIZE || lba > sizeof(bounce) || (lba & (lba - 1)) != 0)
+        return -1;
+    uint64_t off = (uint64_t)(uint32_t)sector * unit;
+    uint32_t len = count * unit;
+    uint8_t* p = buf;
+    while (len > 0) {
+        uint64_t slba = off / lba;
+        uint32_t o = (uint32_t)(off % lba);
+        if (o == 0 && len >= lba) {
+            uint32_t n = len / lba;
+            if (nvme_blk_io(write, slba, p, n) != 0)
+                return -1;
+            uint32_t bytes = n * lba;
+            p += bytes; off += bytes; len -= bytes;
+        } else {
+            uint32_t n = lba - o;
+            if (n > len) n = len;
+            if (nvme_blk_io(0, slba, bounce, 1) != 0)
+                return -1;
+            if (write) {
+                memcpy(bounce + o, p, n);
+                if (nvme_blk_io(1, slba, bounce, 1) != 0)
+                    return -1;
+            } else {
+                memcpy(p, bounce + o, n);
+            }
+            p += n; off += n; len -= n;
+        }
     }
     return 0;
 }
@@ -164,9 +208,11 @@ static int nvme_attach(void) {
         int64_t lbas = proto_read_int64(&out);
         int64_t pstart = proto_read_int64(&out);
         int64_t pend = proto_read_int64(&out);
-        if (lba_size == SECTOR_SIZE && lbas > 0) {
-            printf("espwrite: nvme disk lbas=%lld rootfs lba=%lld..%lld\n",
-                    (long long)lbas, (long long)pstart, (long long)pend);
+        if (lba_size >= SECTOR_SIZE && lba_size <= 4096 &&
+                (lba_size & (lba_size - 1)) == 0 && lbas > 0) {
+            _nvme_lba_size = (uint32_t)lba_size;
+            printf("espwrite: nvme disk lbas=%lld lba_size=%d rootfs lba=%lld..%lld\n",
+                    (long long)lbas, lba_size, (long long)pstart, (long long)pend);
             _nvme_pid = probe_pid;
             ret = 0;
         } else {
@@ -181,36 +227,55 @@ static int nvme_attach(void) {
     return ret;
 }
 
+/* raw_read/raw_write address 512-byte sectors (GPT + boot-sector probes);
+ * the FAT callbacks address the volume's BPB sectors via fat_raw_*. */
 static int raw_read(int32_t sector, void* buf, uint32_t count) {
-    if (_nvme_pid >= 0) return nvme_io(0, sector, buf, count);
+    if (_nvme_pid >= 0) return nvme_io_sz(0, sector, buf, count, SECTOR_SIZE);
     if (_usb_pid >= 0) return usb_io(0, sector, buf, count);
     return sd_read_sectors(sector, buf, count) ==
             (int32_t)(count * SECTOR_SIZE) ? 0 : -1;
 }
 
 static int raw_write(int32_t sector, const void* buf, uint32_t count) {
-    if (_nvme_pid >= 0) return nvme_io(1, sector, (void*)buf, count);
+    if (_nvme_pid >= 0) return nvme_io_sz(1, sector, (void*)buf, count, SECTOR_SIZE);
     if (_usb_pid >= 0) return usb_io(1, sector, (void*)buf, count);
     return sd_write_sectors(sector, buf, count) ==
             (int32_t)(count * SECTOR_SIZE) ? 0 : -1;
 }
 
+static int fat_raw_read(int32_t sector, void* buf, uint32_t count) {
+    if (_nvme_pid >= 0)
+        return nvme_io_sz(0, sector, buf, count, _fat_sector_size);
+    return raw_read(sector, buf, count);
+}
+
+static int fat_raw_write(int32_t sector, const void* buf, uint32_t count) {
+    if (_nvme_pid >= 0)
+        return nvme_io_sz(1, sector, (void*)buf, count, _fat_sector_size);
+    return raw_write(sector, buf, count);
+}
+
+/* FAT callbacks: the library counts sectors in BPB units, while the GPT
+ * gave us _esp_start/_esp_sectors in 512-byte units — convert. */
 static int fat_read_sector(int32_t sector, void* buf) {
-    if (sector < 0 || (uint32_t)sector >= _esp_sectors)
+    uint32_t scale = _fat_sector_size / SECTOR_SIZE;
+    if (sector < 0 || (uint32_t)sector >= _esp_sectors / scale)
         return -1;
-    return raw_read((int32_t)_esp_start + sector, buf, 1);
+    return fat_raw_read((int32_t)(_esp_start / scale) + sector, buf, 1);
 }
 
 static int fat_read_sectors(int32_t sector, void* buf, uint32_t count) {
-    if (sector < 0 || (uint64_t)(uint32_t)sector + count > _esp_sectors)
+    uint32_t scale = _fat_sector_size / SECTOR_SIZE;
+    if (sector < 0 || (uint64_t)(uint32_t)sector + count > _esp_sectors / scale)
         return -1;
-    return raw_read((int32_t)_esp_start + sector, buf, count);
+    return fat_raw_read((int32_t)(_esp_start / scale) + sector, buf, count);
 }
 
 static int fat_write_sector(int32_t sector, const void* buf) {
-    if (sector < 0 || (uint32_t)sector >= _esp_sectors)
+    uint32_t scale = _fat_sector_size / SECTOR_SIZE;
+    if (sector < 0 || (uint32_t)sector >= _esp_sectors / scale)
         return -1;
-    return raw_write((int32_t)_esp_start + sector, buf, 1);
+    return fat_raw_write((int32_t)(_esp_start / scale) + sector, buf, 1);
 }
 
 static int find_esp(void) {
@@ -219,10 +284,13 @@ static int find_esp(void) {
     uint8_t* entries = NULL;
     uint32_t table_bytes;
     int found = -1;
+    /* GPT LBAs are device LBAs; the raw layer here addresses 512-byte
+     * sectors, so scale by the disk LBA size (8 on Apple ANS2 4KiB). */
+    uint32_t lba_scale = _nvme_lba_size / SECTOR_SIZE;
 
     if (sector == NULL)
         return -1;
-    if (raw_read(1, sector, 1) != 0) {
+    if (raw_read((int32_t)lba_scale, sector, 1) != 0) {
         printf("espwrite: GPT header read failed\n");
         free(sector);
         return -1;
@@ -247,7 +315,7 @@ static int find_esp(void) {
         free(sector);
         return -1;
     }
-    if (raw_read((int32_t)hdr->entry_lba, entries,
+    if (raw_read((int32_t)(hdr->entry_lba * lba_scale), entries,
                 table_sectors) != 0) {
         printf("espwrite: GPT table read failed\n");
         free(entries);
@@ -265,13 +333,15 @@ static int find_esp(void) {
         else
             hit = memcmp(e->type_guid, _esp_type, sizeof(_esp_type)) == 0;
         if (hit) {
-            if (e->first_lba > e->last_lba || e->last_lba > 0x7fffffffULL)
+            uint64_t first = e->first_lba * lba_scale;
+            uint64_t last = e->last_lba * lba_scale;
+            if (e->first_lba > e->last_lba || last > 0x7fffffffULL)
                 break;
-            _esp_start = (uint32_t)e->first_lba;
-            _esp_sectors = (uint32_t)(e->last_lba - e->first_lba + 1);
+            _esp_start = (uint32_t)first;
+            _esp_sectors = (uint32_t)(last - first + 1);
             printf("espwrite: %s partition %u lba=%u..%llu (%u MiB)\n",
                     _part_index != 0 ? "GPT" : "ESP", i + 1, _esp_start,
-                    (unsigned long long)e->last_lba, _esp_sectors / 2048U);
+                    (unsigned long long)last, _esp_sectors / 2048U);
             found = 0;
             break;
         }
@@ -281,6 +351,18 @@ static int find_esp(void) {
             printf("espwrite: GPT partition %u not found or empty\n", _part_index);
         else
             printf("espwrite: EFI System Partition not found\n");
+    } else {
+        /* Probe the volume's BPB sector size; from here on the FAT
+         * callbacks address sectors in BPB units (raw_read stays in
+         * 512-byte units, so convert for this one boot-sector read). */
+        uint8_t boot[SECTOR_SIZE];
+        if (raw_read((int32_t)_esp_start, boot, 1) == 0) {
+            uint32_t bps = (uint32_t)boot[11] | ((uint32_t)boot[12] << 8);
+            if (bps >= SECTOR_SIZE && bps <= 4096 && (bps & (bps - 1)) == 0)
+                _fat_sector_size = bps;
+        }
+        if (_fat_sector_size != SECTOR_SIZE)
+            printf("espwrite: FAT sector size %u bytes\n", _fat_sector_size);
     }
     free(entries);
     free(sector);
@@ -290,7 +372,12 @@ static int find_esp(void) {
 static int fat_open(fat32_t* fat) {
     if (fat32_init_ex(fat, fat_read_sector, fat_read_sectors,
                 fat_write_sector) != 0) {
-        printf("espwrite: FAT32 init failed\n");
+        printf("espwrite: FAT32 init failed (ss=%u bps=%u spc=%u res=%u "
+                "nf=%u fsz32=%u tot32=%u rootc=%u)\n",
+                fat->sector_size, fat->bpb.bytes_per_sector,
+                fat->bpb.sectors_per_cluster, fat->bpb.reserved_sector_count,
+                fat->bpb.num_fats, fat->bpb.fat_size32,
+                fat->bpb.total_sectors32, fat->bpb.root_cluster);
         return -1;
     }
     return 0;

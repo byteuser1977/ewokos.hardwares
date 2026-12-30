@@ -427,6 +427,12 @@ static int adsp_rpmh_vote(const char *name) {
     }
     if (count == 0) count = 1;
     corner = count - 1;
+    /* xo.lvl is an ARC clock-enable resource, not a normal corner index:
+     * the validated gaokun-snd power.c forces the bi_tcxo ARC enable value 3
+     * here (clk-rpmh.c).  Deriving it from the level-list length can leave
+     * the LPASS macro buses unclocked even though PAS still authenticates. */
+    if (name[0] == 'x' && name[1] == 'o' && name[2] == '.')
+        corner = 3;
     if (adsp_rpmh_write(addr, corner) != 0) {
         printf("qcom8gen3 adsp: rpmh %s vote failed addr=%x\n", name, addr);
         return -1;

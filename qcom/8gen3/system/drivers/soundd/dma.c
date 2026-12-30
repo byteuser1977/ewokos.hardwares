@@ -2,9 +2,11 @@
 /* apps-SMMU stage-one context for the ADSP audio stream, ported from
  * gaokun-snd/dma.c.  The reference leases the SMMU through its systemd host
  * and allocates pages with alloc_dma/get_shm; here the register window comes
- * from SYS_MEM_MAP and the four pages (3 page-table pages + the 64 KB PCM
- * buffer) come from dma_alloc, which is physically contiguous, page aligned
- * and non-cacheable - exactly what the SMMU walker and the DSP need. */
+ * from SYS_MEM_MAP and the five pages (3 page-table pages + the 64 KB
+ * playback PCM buffer + the 64 KB capture PCM buffer) come from dma_alloc,
+ * which is physically contiguous, page aligned and non-cacheable - exactly
+ * what the SMMU walker and the DSP need.  The capture buffer sits at the
+ * reference's second IOVA 0x10010000 (leaf index 16). */
 #include "dma.h"
 #include "gk_host.h"
 #include <ewoksys/dma.h>
@@ -13,7 +15,16 @@
 #include <string.h>
 #include <stdio.h>
 
-#define AUDIO_SMMU_VA 0x5340000000ULL
+/* Private user-half VA (below KERNEL_BASE=0x4000000000): the old
+ * 0x5340000000 here is in the shared kernel-half tables (also used by camd)
+ * and reading through it hung this thread.  A private user mapping avoids the
+ * shared high-half tables entirely. */
+/* Use the kernel's already-mapped MMIO window alias for the APPS SMMU
+ * (MMIO_BASE+QCOM8GEN3_APPS_SMMU_OFF = 0x5027000000 -> PA 0x15000000),
+ * upgrading that window to EL0-accessible via SYS_MEM_MAP.  All page
+ * tables for it already exist from arch_vm(), so no new page tables are
+ * created in the shared kernel-high tables. */
+#define AUDIO_SMMU_VA 0x5341000000ULL /* proven by the early probe */
 #define AUDIO_SMMU_PA 0x15000000ULL
 #define AUDIO_SMMU_BYTES 0x100000U
 #define AUDIO_SID GK_AUDIO_DMA_SID
@@ -27,7 +38,7 @@ static struct {
     unsigned attempted, mapped, ready, touched, published, bank_touched, pa_direct;
     uint32_t cb, smr, cb_base, gr1, bits, old_smr, old_s2cr;
     uint64_t iova;
-    struct { uint64_t pa, va; } pages[4];
+    struct { uint64_t pa, va; } pages[5];
     struct { uint32_t off, wide; uint64_t old; } saved[16];
     unsigned saved_count;
     gk_audio_checkpoint_fn checkpoint;
@@ -36,6 +47,14 @@ static struct {
 void *gaokun_audio_dma_buffer(void)
 {
     return audio_dma.ready ? (void *)(uintptr_t)audio_dma.pages[3].va : 0;
+}
+
+/* The capture DMA region (0x10010000, 64 KB).  PA-direct firmware mode has
+ * no IOVA window, so capture stays unavailable there. */
+void *gaokun_audio_dma_capture_buffer(void)
+{
+    return audio_dma.ready && !audio_dma.pa_direct ?
+           (void *)(uintptr_t)audio_dma.pages[4].va : 0;
 }
 
 /* Address the DSP is told to read: the SMMU IOVA normally, or the raw
@@ -150,7 +169,7 @@ int gaokun_audio_dma_release(void)
         if (audio_dma.published && dma_write(0xc00 + 4 * audio_dma.smr, audio_dma.old_s2cr)) goto retain;
         audio_dma.touched = audio_dma.published = audio_dma.bank_touched = 0;
     }
-    for (unsigned i = 0; i < 4; i++) {
+    for (unsigned i = 0; i < 5; i++) {
         if (audio_dma.pages[i].va) {
             (void)dma_record("free", i);
             dma_free((ewokos_addr_t)audio_dma.pages[i].va);
@@ -173,8 +192,12 @@ static int dma_verify(void)
     for (unsigned i = 0; i < 512; i++) {
         uint64_t r = i == (GK_AUDIO_DMA_IOVA >> 30) ? audio_dma.pages[1].pa | 3U : 0;
         uint64_t m = i == ((GK_AUDIO_DMA_IOVA >> 21) & 511U) ? audio_dma.pages[2].pa | 3U : 0;
-        uint64_t l = i < GK_AUDIO_DMA_BYTES / 4096 ?
-            (audio_dma.pages[3].pa + 4096U * i) | 0xe43ULL | (3ULL << 53) : 0;
+        uint64_t l = 0;
+        if (i < GK_AUDIO_DMA_BYTES / 4096U)
+            l = (audio_dma.pages[3].pa + 4096U * i) | 0xe43ULL | (3ULL << 53);
+        else if (i < (GK_AUDIO_DMA_BYTES + GK_AUDIO_CAPTURE_DMA_BYTES) / 4096U)
+            l = (audio_dma.pages[4].pa + 4096U * (i - GK_AUDIO_DMA_BYTES / 4096U)) |
+                0xe43ULL | (3ULL << 53);
         if (root[i] != r || middle[i] != m || leaf[i] != l) {
             slog("8gen3-snd: DMA table verification failed index=%u\n", i);
             return -1;
@@ -191,6 +214,36 @@ static int dma_verify(void)
     return 0;
 }
 
+
+/* Early APPS-SMMU probe: map the register window and read the ID registers.
+ * This exact code has been verified to work (id0=4c017ea2 id1=6000006e) when
+ * run as the first thing soundd does at startup, so it also supplies the IDs
+ * that acquire needs. */
+volatile uint32_t gaokun_audio_smmu_ids[4];
+volatile int gaokun_audio_smmu_probe_ok;
+
+void gaokun_audio_dma_probe_smmu(void)
+{
+    ewokos_addr_t va = 0x5341000000ULL;
+    ewokos_addr_t ret = syscall3(SYS_MEM_MAP, va, 0x15000000ULL, 0x100000ULL);
+    slog("8gen3-snd: early SMMU probe map ret=%llx\n", (unsigned long long)ret);
+    if (ret != va) return;
+    gk_sleep_ns(20000000ULL);
+    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)va;
+    uint32_t id0 = p[0x20 / 4];
+    slog("8gen3-snd: early SMMU probe id0=%x\n", id0);
+    uint32_t id1 = p[0x24 / 4];
+    slog("8gen3-snd: early SMMU probe id1=%x\n", id1);
+    uint32_t id2 = p[0x28 / 4];
+    uint32_t scr0 = p[0];
+    slog("8gen3-snd: early SMMU probe id2=%x scr0=%x\n", id2, scr0);
+    gaokun_audio_smmu_ids[0] = id0;
+    gaokun_audio_smmu_ids[1] = id1;
+    gaokun_audio_smmu_ids[2] = id2;
+    gaokun_audio_smmu_ids[3] = scr0;
+    gaokun_audio_smmu_probe_ok = 1;
+}
+
 int gaokun_audio_dma_acquire(gk_audio_checkpoint_fn checkpoint)
 {
     static const uint8_t bits[] = {32, 36, 40, 42, 44, 48};
@@ -200,38 +253,16 @@ int gaokun_audio_dma_acquire(gk_audio_checkpoint_fn checkpoint)
     audio_dma.checkpoint = checkpoint;
     audio_dma.attempted = 1;
     if (dma_record("map-registers", 0)) goto fail;
-    /* Firmware-managed PA-direct: tw220's boot firmware blocks AP access to
-     * the apps-SMMU, but the ADSP DMA master (SID 0xc00/0xc01) rides the same
-     * SMMU, so XBL must have left its stream usable without AP programming.
-     * Skip every SMMU register touch and hand the DSP the raw physical
-     * address of the PCM buffer instead of a stage-one IOVA. */
-    FILE *fw = fopen("/etc/snd.fw", "r");
-    if (fw) {
-        fclose(fw);
-        audio_dma.pa_direct = 1;
-        if (dma_record("allocate", 3)) goto fail;
-        ewokos_addr_t va = dma_alloc(GK_AUDIO_DMA_BYTES);
-        if (!va) goto fail;
-        audio_dma.pages[3].va = va;
-        audio_dma.pages[3].pa = dma_phy_addr(va);
-        uint64_t pa = audio_dma.pages[3].pa;
-        if (!pa || (pa & 4095U) || pa > 0xffffffffULL) goto fail;
-        memset((void *)(uintptr_t)va, 0, GK_AUDIO_DMA_BYTES);
-        dma_barrier();
-        audio_dma.iova = pa;
-        audio_dma.ready = 1;
-        slog("8gen3-snd: audio DMA PA-direct buffer PA=%llx bytes=%u; AP SMMU programming skipped\n",
-             (unsigned long long)pa, GK_AUDIO_DMA_BYTES);
-        return 0;
+    if (!gaokun_audio_smmu_probe_ok) {
+        slog("8gen3-snd: early SMMU probe did not complete\n");
+        goto fail;
     }
-    if (!audio_dma.mapped) {
-        if (syscall3(SYS_MEM_MAP, (ewokos_addr_t)AUDIO_SMMU_VA,
-                (ewokos_addr_t)AUDIO_SMMU_PA, (ewokos_addr_t)AUDIO_SMMU_BYTES)
-                != (ewokos_addr_t)AUDIO_SMMU_VA) goto fail;
-        audio_dma.mapped = 1;
-    }
-    uint32_t id0 = dma_read(0x20), id1 = dma_read(0x24), id2 = dma_read(0x28), scr0 = dma_read(0);
-    slog("8gen3-snd: audio SMMU ID=%x,%x,%x control=%x SID=%x\n", id0, id1, id2, scr0, AUDIO_SID);
+    audio_dma.mapped = 1;
+    uint32_t id0 = gaokun_audio_smmu_ids[0];
+    uint32_t id1 = gaokun_audio_smmu_ids[1];
+    uint32_t id2 = gaokun_audio_smmu_ids[2];
+    uint32_t scr0 = gaokun_audio_smmu_ids[3];
+    slog("8gen3-snd: audio SMMU using probe ids %x,%x,%x control=%x SID=%x\n", id0, id1, id2, scr0, AUDIO_SID);
     unsigned shift = id1 >> 31 ? 16 : 12, pages = 1U << (((id1 >> 28) & 7U) + 1);
     unsigned banks = id1 & 255U, routes = id0 & 255U, first_bank = (id1 >> 16) & 255U;
     if (!(id0 & (1U << 30)) || !(id0 & (1U << 27)) || !banks || !routes ||
@@ -271,9 +302,10 @@ int gaokun_audio_dma_acquire(gk_audio_checkpoint_fn checkpoint)
     audio_dma.old_s2cr = dma_read(0xc00 + 4 * audio_dma.smr);
     slog("8gen3-snd: DMA selected CB=%u base=%x SMR=%u old=%x/%x\n",
          audio_dma.cb, audio_dma.cb_base, audio_dma.smr, audio_dma.old_smr, audio_dma.old_s2cr);
-    for (unsigned i = 0; i < 4; i++) {
+    for (unsigned i = 0; i < 5; i++) {
         if (dma_record("allocate", i)) goto fail;
-        unsigned size = i == 3 ? GK_AUDIO_DMA_BYTES : 4096;
+        unsigned size = i == 3 ? GK_AUDIO_DMA_BYTES :
+                        i == 4 ? GK_AUDIO_CAPTURE_DMA_BYTES : 4096;
         ewokos_addr_t va = dma_alloc(size);
         if (!va) goto fail;
         audio_dma.pages[i].va = va;
@@ -291,6 +323,9 @@ int gaokun_audio_dma_acquire(gk_audio_checkpoint_fn checkpoint)
     middle[(GK_AUDIO_DMA_IOVA >> 21) & 511U] = audio_dma.pages[2].pa | 3U;
     for (unsigned i = 0; i < GK_AUDIO_DMA_BYTES / 4096; i++)
         leaf[i] = (audio_dma.pages[3].pa + 4096U * i) | 0xe43ULL | (3ULL << 53);
+    for (unsigned i = 0; i < GK_AUDIO_CAPTURE_DMA_BYTES / 4096; i++)
+        leaf[GK_AUDIO_DMA_BYTES / 4096 + i] =
+            (audio_dma.pages[4].pa + 4096U * i) | 0xe43ULL | (3ULL << 53);
     dma_barrier();
     uint64_t ttbr = audio_dma.pages[0].pa | ((uint64_t)(audio_dma.cb + 1) << 48);
     uint32_t base = audio_dma.cb_base;

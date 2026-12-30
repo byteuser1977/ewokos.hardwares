@@ -58,6 +58,22 @@ struct nv_hw_profile {
     } policy;
 };
 
+static inline const struct nv_hw_profile *nv_hw_gb10(void)
+{
+    /* Blackwell GB10 (sm_121a): 48 SMs x 48 warps, 64K regs/SM, 48KB default
+     * shared memory.  Timing starts from the GA10B profile until board
+     * measurements justify per-unit adjustments. */
+    static const struct nv_hw_profile p = {
+        "gb10", 1, 121,
+        {32, 48 * 1024, NV_GA10B_ALLOCATABLE_GPRS, 2, 8, 32,
+         65536, 65536, 256, 4, 1024, 48},
+        {6, 13, 17, 13, 82, 1, 8, 4, 2, 4, 5},
+        {NV_GA10B_SCHEDULE_RUN_SLOTS, 64, 64, 1000, 20000, 10000,
+         8, 2, 4, 8, 4, NV_GA10B_MAX_UNROLL, NV_GA10B_MAX_UNROLL_AGGRESSIVE}
+    };
+    return &p;
+}
+
 static inline const struct nv_hw_profile *nv_hw_ga10b(void)
 {
     /* Slot guards are independent of cycle delays; never substitute one for the other. */

@@ -14,8 +14,10 @@
  * as RETRY and retried from the feeder loop, never busy-waited. */
 #include "backend.h"
 #include "playback.h"
+#include "capture.h"
 #include "protocol.h"
 #include "gk_host.h"
+#include "dma.h"
 #include <qcom8gen3_adsp_pas.h>
 #include <ewoksys/dma.h>
 #include <ewoksys/syscall.h>
@@ -40,6 +42,7 @@ static struct {
     int response;
     uint64_t deadline, probe_at;
     unsigned rounds;
+    unsigned capture_started, capture_failed;
 } be;
 
 static int be_call(uint32_t op, ewokos_addr_t arg, ewokos_addr_t size)
@@ -63,6 +66,8 @@ static void be_receive(const uint8_t *data, uint32_t bytes)
 {
     if (be.state == BE_PLAYBACK) {
         gaokun_audio_playback_receive(data, bytes);
+        if (!be.capture_failed)
+            gaokun_audio_capture_receive(data, bytes);
         return;
     }
     int rc = gk_audio_spf_response(data, bytes, be.spf_token, &be.spf_state);
@@ -99,6 +104,22 @@ int audio_backend_init(void)
 {
     if (be.state == BE_FAILED) return -1;
     if (be.tx_va && be.rx_va) return 0;
+
+    /* Program the APPS-SMMU stream and build the PCM/capture DMA buffers
+     * FIRST, before the GPR transport dma_alloc() calls below.  Reading the
+     * SMMU ID registers works at this point (verified in the standalone
+     * probe: id0=4c017ea2 id1=6000006e); doing the same read after two
+     * dma_alloc() calls (which flip direct-map attributes and flush the TLB)
+     * consistently stalled the thread and wedged the bus.  Later
+     * gaokun_audio_dma_acquire() calls see ready=1 and do no register I/O. */
+    {
+        extern void gaokun_audio_dma_probe_smmu(void);
+        static int probed;
+        if (!probed) { probed = 1; gaokun_audio_dma_probe_smmu(); }
+    }
+    if (gaokun_audio_dma_acquire(be_checkpoint) != 0)
+        slog("8gen3-snd: early audio DMA acquire failed\n");
+
     be.tx_va = dma_alloc(BE_TX_BYTES);
     be.rx_va = dma_alloc(BE_RX_BYTES);
     if (!be.tx_va || !be.rx_va) {
@@ -155,6 +176,18 @@ uint64_t audio_backend_stop_state(uint64_t ticket)
 {
     if (be.state != BE_PLAYBACK) return (uint64_t)-1;
     return gaokun_audio_playback_control_state(ticket);
+}
+
+unsigned audio_backend_capture_ready(void)
+{
+    return be.state == BE_PLAYBACK && be.capture_started && !be.capture_failed &&
+           gaokun_audio_capture_ready();
+}
+uint64_t audio_backend_capture_read(void *data, uint64_t capacity)
+{
+    if (be.state != BE_PLAYBACK || !be.capture_started || be.capture_failed)
+        return 0;
+    return gaokun_audio_capture_read(data, capacity);
 }
 
 /* One SPF round expired: the ADSP may still be coming up (powerd boots it
@@ -251,5 +284,20 @@ void audio_backend_poll(void)
     if (be.state == BE_PLAYBACK) {
         if (gaokun_audio_playback_poll() < 0)
             be_fail("playback session quarantined");
+        /* Capture bring-up starts after playback is ready, exactly like the
+         * reference adsp.c: a capture failure quarantines only the DMIC path;
+         * playback continues. */
+        if (!be.capture_started && !be.capture_failed &&
+            gaokun_audio_playback_ready()) {
+            if (!gaokun_audio_capture_begin(be_send, NULL, be_checkpoint)) {
+                be.capture_started = 1;
+                slog("8gen3-snd: starting DMIC capture bring-up\n");
+            }
+        }
+        if (be.capture_started && !be.capture_failed &&
+            gaokun_audio_capture_poll() < 0) {
+            be.capture_failed = 1;
+            slog("8gen3-snd: DMIC capture failed; playback continues\n");
+        }
     }
 }

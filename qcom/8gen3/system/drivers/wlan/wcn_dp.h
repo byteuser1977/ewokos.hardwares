@@ -18,6 +18,8 @@ unsigned wcn_dp_tx_packets(void);
 unsigned wcn_dp_tx_completions(void);
 /* "reo=.. rx_hp=.. refill=.." snapshot proving whether RXDMA advances. */
 void wcn_dp_hw_state(char *out, unsigned size);
+/* Read-only ring/queue snapshot logged when the TX watchdog condemns the engine. */
+void wcn_dp_wedge_dump(void);
 void wcn_dp_mac2_filter_req(int on);
 int wcn_dp_can_transmit(void);
 void wcn_dp_tx_batch_begin(void);

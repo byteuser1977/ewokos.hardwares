@@ -24,6 +24,18 @@
 # Pico GPIO hardware reset.  MAC confirmed up, so netd (DHCP) now starts too.
 @/bin/ipcserv /drivers/orin.nano/net     /dev/eth0
 @/bin/ipcserv /drivers/netd              /dev/net0 /dev/eth0
+# WiFi (RTL8822CE on PCIe C1, M.2 Key-E): the driver (scan, auth/assoc,
+# WPA2-PSK 4-way handshake, CCMP data path) is verified on the board, but it
+# is not auto-started so the rescue console stays reachable while the wired
+# path is the default route.  Bring it up by hand:
+#   /bin/ipcserv /drivers/orin.nano/wland /dev/wl0
+#   devcmd /dev/wl0 scan ; devcmd /dev/wl0 list
+#   devcmd /dev/wl0 connect <ssid> <pass>
+#   /bin/ipcserv /drivers/netd /dev/net1 /dev/wl0     # DHCP on /dev/net1
+# and probe bring-up stages with wifiprobe (pg/bpmp/appl/attach/power/efuse/
+# dbi/dump; each stage owns the slot exclusively).
+# @/bin/ipcserv /drivers/orin.nano/wland   /dev/wl0
+# @/bin/ipcserv /drivers/netd              /dev/net1 /dev/wl0
 # microSD (SDMMC1) bring-up probe: cold-owns the controller via BPMP, runs the
 # SD init sequence and dumps sector 0.  One-shot; progress/result land on the
 # serial console via klog.  Recover with the Pico GPIO hardware reset.

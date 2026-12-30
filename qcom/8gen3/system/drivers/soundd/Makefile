@@ -8,8 +8,9 @@ TARGET_DIR = $(BUILD_DIR)/rootfs
 LDFLAGS = -L $(BUILD_DIR)/lib
 CFLAGS += -I $(BUILD_DIR)/include -I ../../../include
 
-SRCS = soundd.c backend.c playback.c graph.c memory.c dma.c \
-       lpass.c swr_stream.c soundwire.c wsa.c protocol.c
+SRCS = soundd.c backend.c playback.c capture.c cap_graph.c graph.c \
+       memory.c dma.c lpass.c swr_stream.c soundwire.c wsa.c protocol.c \
+       va.c micbias.c power.c
 OBJS = $(addprefix $(ARCH)/,$(SRCS:.c=.o))
 TARGET = $(TARGET_DIR)/drivers/8gen3/soundd
 

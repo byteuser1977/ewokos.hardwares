@@ -110,34 +110,147 @@ static volatile uint8_t* _gicr[CPU_MAX_CORES];
 static uint64_t _spi_route_aff;
 static uint32_t _boot_core;
 
-/* Logical core 0 must be the UEFI boot core; keep in sync with
- * orin_resolve_core_id (early_vectors.S).  This is the board-verified
- * Orin NX 16GB layout from the original port (clusters 1 and 2). */
-static const uint64_t _orin_nx_core_mpidr[ORIN_CORES] = {
+/* Core table handed over by the loader (firmware DTB /cpus/cpu@*).  Index is
+ * the logical core id and index 0 is the boot core, which is what boot.S
+ * assumes; early_vectors.S resolves ids from the same bootinfo page with the
+ * MMU off, so both sides must agree byte for byte. */
+static uint64_t _core_mpidr[ORIN_MAX_CORES];
+static uint32_t _core_count;
+static int _cores_loaded;
+
+_Static_assert(__builtin_offsetof(orin_bootinfo_t, magic) ==
+        ORIN_BOOTINFO_OFF_MAGIC, "early_vectors.S magic offset");
+_Static_assert(__builtin_offsetof(orin_bootinfo_t, version) ==
+        ORIN_BOOTINFO_OFF_VERSION, "early_vectors.S version offset");
+_Static_assert(__builtin_offsetof(orin_bootinfo_t, core_count) ==
+        ORIN_BOOTINFO_OFF_CORE_COUNT, "early_vectors.S core_count offset");
+_Static_assert(__builtin_offsetof(orin_bootinfo_t, core_mpidr) ==
+        ORIN_BOOTINFO_OFF_CORE_MPIDR, "early_vectors.S core_mpidr offset");
+
+static const uint64_t g_orin_nx_lo_mpidr[ORIN_CORES] = {
+    0x0ULL,     0x100ULL,   0x200ULL,   0x300ULL,     /* cluster0: 4 cores */
+    0x10000ULL, 0x10100ULL, 0x10200ULL, 0x10300ULL,   /* cluster1: 4 cores */
+};
+static const uint64_t g_orin_nx_hi_mpidr[ORIN_CORES] = {
     0x10000ULL, 0x10100ULL, 0x10200ULL, 0x10300ULL,   /* cluster1: 4 cores */
     0x20000ULL, 0x20100ULL, 0x20200ULL, 0x20300ULL,   /* cluster2: 4 cores */
 };
 
+static int orin_mpidr_in(const uint64_t* list, uint32_t count, uint64_t v) {
+    for (uint32_t i = 0; i < count; i++)
+        if (list[i] == v)
+            return 1;
+    return 0;
+}
+
+static int orin_mpidr_shape_ok(uint64_t v) {
+    if (v & ~0xFFFFFFULL)
+        return 0;
+    if ((v & 0xFFULL) != 0)
+        return 0;
+    if (((v >> 8) & 0xFFULL) > 3)
+        return 0;
+    if (((v >> 16) & 0xFFULL) > 2)
+        return 0;
+    return 1;
+}
+
+static int orin_core_table_ok(const uint64_t* table, uint32_t count,
+        uint64_t self) {
+    if (count == 0 || count > ORIN_MAX_CORES)
+        return 0;
+    int have_self = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t v = table[i] & 0xFFFFFFULL;
+        if (!orin_mpidr_shape_ok(v))
+            return 0;
+        for (uint32_t j = 0; j < i; j++)
+            if ((table[j] & 0xFFFFFFULL) == v)
+                return 0;
+        if (v == self)
+            have_self = 1;
+    }
+    return have_self;
+}
+
+static uint32_t orin_known_cores(uint64_t* dst, uint64_t self,
+        const uint64_t* known, uint32_t known_n) {
+    uint32_t count = 0;
+    if (!orin_mpidr_in(known, known_n, self)) {
+        for (uint32_t i = 0; i < known_n && i < ORIN_MAX_CORES; i++)
+            dst[count++] = known[i];
+        return count;
+    }
+    dst[count++] = self;
+    for (uint32_t i = 0; i < known_n && count < ORIN_MAX_CORES; i++) {
+        if (known[i] == self)
+            continue;
+        dst[count++] = known[i];
+    }
+    return count;
+}
+
 void orin_cores_init(void) {
+    if (_cores_loaded)
+        return;
+    _cores_loaded = 1;
+
+    uint64_t self;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(self));
+    self &= 0xFFFFFFULL;
+
+    const uint64_t* known = (self < 0x10000ULL) ? g_orin_nx_lo_mpidr :
+            g_orin_nx_hi_mpidr;
+
+    const orin_bootinfo_t* bi = orin_bootinfo();
+    int loaded = 0;
+    if (bi->magic == ORIN_BOOTINFO_MAGIC && bi->version >= 2 &&
+            bi->core_count > 0 && bi->core_count <= ORIN_MAX_CORES) {
+        uint64_t tmp[ORIN_MAX_CORES];
+        for (uint32_t i = 0; i < bi->core_count; i++)
+            tmp[i] = bi->core_mpidr[i] & 0xFFFFFFULL;
+        if (orin_core_table_ok(tmp, bi->core_count, self)) {
+            _core_count = bi->core_count;
+            for (uint32_t i = 0; i < _core_count; i++)
+                _core_mpidr[i] = tmp[i];
+            loaded = 1;
+        }
+    }
+    if (!loaded)
+        _core_count = orin_known_cores(_core_mpidr, self, known, ORIN_CORES);
+
+    orin_bootinfo_t* biw = orin_bootinfo();
+    if (biw->magic == ORIN_BOOTINFO_MAGIC && biw->version >= 1) {
+        uint32_t old_ver = biw->version;
+        if (old_ver < 2)
+            biw->board_flags = 0;
+        biw->version = ORIN_BOOTINFO_VERSION;
+        biw->core_count = _core_count;
+        for (uint32_t i = 0; i < ORIN_MAX_CORES; i++)
+            biw->core_mpidr[i] = (i < _core_count) ? _core_mpidr[i] : 0;
+    }
 }
 
 uint32_t orin_core_count(void) {
-    return ORIN_CORES;
+    orin_cores_init();
+    return _core_count;
 }
 
 uint64_t orin_core_mpidr(uint32_t core) {
-    if (core >= ORIN_CORES)
+    orin_cores_init();
+    if (core >= _core_count)
         return 0;
-    return _orin_nx_core_mpidr[core];
+    return _core_mpidr[core];
 }
 
 uint32_t orin_core_id(void) {
+    orin_cores_init();
     uint64_t mpidr;
     __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
     /* Aff0/Aff1/Aff2 (bits 23:0); Aff2 is the cluster and must be kept. */
     mpidr &= 0xFFFFFFULL;
-    for (uint32_t i = 0; i < ORIN_CORES; i++) {
-        if (_orin_nx_core_mpidr[i] == mpidr)
+    for (uint32_t i = 0; i < _core_count; i++) {
+        if (_core_mpidr[i] == mpidr)
             return i;
     }
     return 0;

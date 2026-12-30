@@ -45,6 +45,13 @@ typedef struct {
     uint32_t pg;
     uint32_t ctl_num;   /* PCIe controller number for BPMP ctrl_state (C1=1,C4=4,C8=8) */
     uint32_t max_speed; /* LNKCTL2 target link speed cap, 0 = leave at hardware max */
+    /* 1 = program the P2U lanes during cold-own.  Mainline needs no P2U
+     * programming on Tegra234 at all (the p2u nodes have no clocks/resets and
+     * phy-tegra194-p2u.c has empty ops for the tegra234 compatible), so this
+     * tuning is inherited Tegra194 behaviour.  It is kept where it is known
+     * to work; C1's lane (p2u_hsio_3) takes an EL3 RAS fault from the access
+     * on the Orin Nano devkit, so it is skipped there. */
+    uint32_t p2u_tune;
     uint64_t mmio_pci, mmio_phy;
     uint32_t mmio_size;
 } pcie_ctl_t;
@@ -71,6 +78,7 @@ static const pcie_ctl_t _ctl[ORIN_PCIE_CTL_COUNT] = {
         .reset_core = ORIN_C4_RESET_CORE, .reset_apb = ORIN_C4_RESET_APB,
         .pg = ORIN_C4_PG, .ctl_num = 4,
         .max_speed = ORIN_C4_MAX_LINK_SPEED,
+        .p2u_tune = 1,
         .mmio_pci = ORIN_PCIE_C4_MMIO_PCI, .mmio_phy = ORIN_PCIE_C4_MMIO_PHY,
         .mmio_size = ORIN_PCIE_C4_MMIO_SIZE,
     },
@@ -81,7 +89,7 @@ static const pcie_ctl_t _ctl[ORIN_PCIE_CTL_COUNT] = {
         .p2u = { ORIN_C7_P2U0_PHY, ORIN_C7_P2U1_PHY, 0, 0 }, .lanes = 2,
         .clk_core = ORIN_C7_CLK_CORE, .clk_aux = ORIN_C7_CLK_MONITOR,
         .reset_core = ORIN_C7_RESET_CORE, .reset_apb = ORIN_C7_RESET_APB,
-        .pg = ORIN_C7_PG, .ctl_num = 7,
+        .pg = ORIN_C7_PG, .ctl_num = 7, .p2u_tune = 1,
         .max_speed = ORIN_C7_MAX_LINK_SPEED,
         .mmio_pci = ORIN_PCIE_C7_MMIO_PCI, .mmio_phy = ORIN_PCIE_C7_MMIO_PHY,
         .mmio_size = ORIN_PCIE_C7_MMIO_SIZE,
@@ -93,7 +101,7 @@ static const pcie_ctl_t _ctl[ORIN_PCIE_CTL_COUNT] = {
         .p2u = { ORIN_C8_P2U0_PHY, ORIN_C8_P2U1_PHY, 0, 0 }, .lanes = 2,
         .clk_core = ORIN_C8_CLK_CORE, .clk_aux = ORIN_C8_CLK_M,
         .reset_core = ORIN_C8_RESET_CORE, .reset_apb = ORIN_C8_RESET_APB,
-        .pg = ORIN_C8_PG, .ctl_num = 8,
+        .pg = ORIN_C8_PG, .ctl_num = 8, .p2u_tune = 1,
         .mmio_pci = ORIN_PCIE_C8_MMIO_PCI, .mmio_phy = ORIN_PCIE_C8_MMIO_PHY,
         .mmio_size = ORIN_PCIE_C8_MMIO_SIZE,
     },
@@ -238,6 +246,7 @@ static inline void dbi_wr8(uint32_t off, uint8_t v) {
 
 /* Defined with the enumeration helpers further down. */
 static int pcie_cap_of(uint8_t bus, uint8_t dev, uint8_t func);
+static int prepare_scan(int ctl);
 
 /* Cap the root port's target link speed before training.
  *
@@ -583,9 +592,10 @@ int bsp_pcie_cold_own(int ctl) {
      * phy_power_on before appl config).  The pll_init MRQ is EP-controller-
      * only (invalid for a root port), so skip PLL and rely on firmware NVHS
      * setup, but re-tune the P2U lanes after the power-gate cycle. */
-    for (uint32_t i = 0; i < c->lanes && i < 4; i++)
+    for (uint32_t i = 0; c->p2u_tune && i < c->lanes && i < 4; i++)
         p2u_init(_p2u_va[i]);
-    klog("orin pcie: ctl%d p2u phy init done (%u lanes)\n", ctl, c->lanes);
+    klog("orin pcie: ctl%d p2u phy %s (%u lanes)\n", ctl,
+            c->p2u_tune ? "init done" : "tuning skipped", c->lanes);
 
     /* 3. appl config (apb domain): RP mode, DBI/iATU base, cache attrs.
      * Done BEFORE deasserting core reset, per upstream config_controller. */
@@ -705,6 +715,62 @@ int bsp_pcie_cold_own(int ctl) {
  * ECAM viewport: walking an endpoint's capability list there hit a register
  * hole and took the driver down with a data abort.
  */
+/*
+ * Inherit the controller exactly as the firmware left it: no BPMP call, no
+ * hot reset, no P2U tuning.  Used by endpoints whose slot UEFI already
+ * trained and where the cold-own path is not safe to run (C1's P2U lane
+ * access faults on the Orin Nano devkit).
+ *
+ * Only the MEM outbound window is (re)programmed, so a BAR mapped by this
+ * driver reaches the endpoint; the config window is retargeted per BDF by
+ * the enumeration helpers.  Returns 0 when the link is up in L0 with the
+ * data layer reporting link-up, i.e. when config requests will complete.
+ */
+int bsp_pcie_inherit(int ctl) {
+    if (ctl < 0 || ctl >= ORIN_PCIE_CTL_COUNT)
+        return -1;
+    const pcie_ctl_t* c = &_ctl[ctl];
+
+    /* The appl window belongs to the controller's power partition, and every
+     * PCIe partition the firmware leaves behind is powered off after
+     * ExitBootServices (measured on the Orin Nano devkit: PCIEX1A/4BB/8B all
+     * report state=0).  Reading an unpowered appl register is an EL3 RAS
+     * fault, so ask BPMP before mapping anything. */
+    if (bsp_bpmp_init() != 0)
+        return -1;
+    uint32_t state = 0;
+    if (bsp_bpmp_pg_get_state(c->pg, &state) != 0 || state != ORIN_PG_STATE_ON) {
+        klog("orin pcie: ctl%d power domain %u is off (state=%u), "
+                "nothing to inherit\n", ctl, c->pg, state);
+        return -1;
+    }
+
+    if (rc_map_windows(c) != 0) {
+        klog("orin pcie: ctl%d inherit: register map failed\n", ctl);
+        return -1;
+    }
+    _cfg_phys = c->cfg;
+
+    uint32_t ltssm = (appl_rd(APPL_DEBUG) >> 3) & 0x3f;
+    uint32_t dl = appl_rd(APPL_LINK_STATUS);
+    if (ltssm != LTSSM_L0 || !(dl & APPL_RDLH_LINK_UP)) {
+        klog("orin pcie: ctl%d inherit: link not up (LTSSM=%u status=%x)\n",
+                ctl, ltssm, dl);
+        return -1;
+    }
+    if (pcie_setup_mem_atu(ctl) != 0) {
+        klog("orin pcie: ctl%d inherit: MEM iATU program failed\n", ctl);
+        return -1;
+    }
+    if (prepare_scan(ctl) != 0)
+        return -1;
+    klog("orin pcie: ctl%d inherited firmware link (LTSSM=L0 status=%x, "
+            "mem iATU pci=%llx phy=%llx)\n", ctl, dl,
+            (unsigned long long)c->mmio_pci,
+            (unsigned long long)c->mmio_phy);
+    return 0;
+}
+
 void bsp_pcie_link_info(void) {
     /*
      * Every access is a 32-bit read at a 4-byte aligned offset. Status (0x06)

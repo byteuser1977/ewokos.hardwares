@@ -21,4 +21,9 @@ uint64_t audio_backend_volume(uint64_t percent);
 uint64_t audio_backend_stop(void);
 /* 0 = pending, 1 = done, (uint64_t)-1 = failed. */
 uint64_t audio_backend_stop_state(uint64_t ticket);
+/* Capture (DMIC) readiness and non-blocking drain of completed PCM bytes.
+ * Capture is brought up after playback is ready; its failure never stops
+ * playback. */
+unsigned audio_backend_capture_ready(void);
+uint64_t audio_backend_capture_read(void *data, uint64_t capacity);
 #endif

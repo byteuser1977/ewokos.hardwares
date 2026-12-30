@@ -55,6 +55,11 @@ basic_sys: kernel_heads ewok_heads platform_headers
 	# per LICENCE.nvidia) for the vicprobe M1 bring-up.
 	@mkdir -p $(TARGET_DIR)/drivers/$(HW)/firmware
 	@cp -p firmware/vic.bin firmware/LICENCE.nvidia $(TARGET_DIR)/drivers/$(HW)/firmware/
+	# RTL8822CE softmac image (linux-firmware rtw88/rtw8822c_fw.bin, binary-only
+	# under firmware/LICENSE.realtek) at the path the wlan driver loads from.
+	@mkdir -p $(TARGET_DIR)/usr/lib/firmware/rtw88
+	@cp -p firmware/rtw8822c_fw.bin firmware/LICENSE.realtek \
+		$(TARGET_DIR)/usr/lib/firmware/rtw88/
 	@mkdir -p ${TARGET_DIR}/etc
 	@cp -Rp etc/basic/. ${TARGET_DIR}/etc/
 	# ops.cubin next to the models: llm needs it, and the boot image's

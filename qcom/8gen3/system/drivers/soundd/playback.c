@@ -23,6 +23,7 @@ enum { SLOT_FREE, SLOT_QUEUED, SLOT_DSP };
 
 static struct {
     unsigned phase, ready, accepting, running, may_run, amps, confirmed, fault, cleaning, volume;
+    unsigned stop_retries;
     unsigned write_at, send_at, request, ticket, completed, control_result;
     unsigned command_volume, applied_volume;
     uint32_t control_sequence, data_sequence, handle, submitted, completed_buffers;
@@ -108,8 +109,9 @@ static void playback_fail(void)
     playback.ready = playback.accepting = 0;
     playback.fault = 1;
     (void)playback.checkpoint("PCM-playback-failed");
-    slog("8gen3-snd: playback failure phase=%u opcode=%x status=%x; stopping DSP before DMA teardown\n",
-         playback.phase, playback.opcode, playback.status);
+    slog("8gen3-snd: playback failure phase=%u opcode=%x status=%x wait=%u rsp=%d cmd=%u; stopping DSP before DMA teardown\n",
+         playback.phase, playback.opcode, playback.status, playback.waiting,
+         playback.response, playback.command);
     if (gaokun_audio_lpass_fw_managed()) {
         /* tw220: STOP/FLUSH/re-START of the firmware graph wedges the SoC
          * (verified live).  Quarantine without any further DSP command and
@@ -128,6 +130,7 @@ static void playback_fail(void)
     }
     playback.cleaning = 1;
     playback.command = playback.waiting = 0;
+    playback.stop_retries = 0;
     playback.phase = playback.may_run ? PB_STOP : PB_CLOSE;
 }
 void gaokun_audio_playback_receive(const uint8_t *p, uint32_t bytes)
@@ -178,6 +181,14 @@ void gaokun_audio_playback_receive(const uint8_t *p, uint32_t bytes)
         gk_audio_le32(p + hdr) == playback.opcode) {
         playback.status = gk_audio_le32(p + hdr + 4);
         playback.response = playback.status ? -1 : 1;
+        slog("8gen3-snd: playback rsp token=%x opcode=%x status=%x\n",
+             token, gk_audio_le32(p + hdr), gk_audio_le32(p + hdr + 4));
+    } else if (playback.waiting && !playback.response &&
+               op == GK_AUDIO_BASIC_RSP && token == playback.token &&
+               bytes - hdr >= 8) {
+        slog("8gen3-snd: playback rsp rejected token=%x src=%x dst=%x op=%x val=%x want=%x\n",
+             token, gk_audio_le32(p + 8), gk_audio_le32(p + 12),
+             gk_audio_le32(p + hdr), gk_audio_le32(p + hdr + 4), playback.opcode);
     }
 }
 static int playback_command(unsigned phase)
@@ -218,7 +229,23 @@ static int playback_command(unsigned phase)
         playback.command = playback.waiting = 0;
         return rc;
     }
-    return gk_now_ns() < playback.deadline ? 1 : -1;
+    if (gk_now_ns() < playback.deadline) return 1;
+    if (phase == PB_STOP && playback.stop_retries < 2) {
+        /* The DSP occasionally drops the first STOP while the tail of the
+         * stream is still draining; resending the identical STOP immediately
+         * gets a status=0 ack (verified in the GPR dump).  Give it two fresh
+         * tokens before treating it as a failure. */
+        playback.stop_retries++;
+        slog("8gen3-snd: playback STOP timeout, retry %u token=%x\n",
+             playback.stop_retries, playback.token);
+        playback.command = playback.waiting = 0;
+        playback.response = 0;
+        return 1;
+    }
+    slog("8gen3-snd: playback command timeout phase=%u opcode=%x token=%x sent=%u queued=%u response=%d\n",
+         phase, playback.opcode, playback.token, playback.waiting,
+         playback.command, playback.response);
+    return -1;
 }
 static int playback_submit(void)
 {
@@ -369,6 +396,7 @@ int gaokun_audio_playback_poll(void)
             }
             if (gaokun_audio_lpass_enable(0)) { playback_fail(); break; }
             playback.amps = 0;
+            playback.stop_retries = 0;
             playback.phase = PB_STOP;
         } else if (queued && !playback.running) playback.phase = PB_PREPARE;
         else if (volume_changed) playback.phase = PB_VOLUME;

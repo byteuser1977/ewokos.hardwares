@@ -36,6 +36,7 @@ static struct {
     unsigned rates_len,ht,vht,he,nss,width,center,phymode,ht_rates_len,max_width,he_len,he_allowed;
     unsigned tx_done_base;
     uint64_t probe_ms;
+    unsigned probe_tx_base;
     /* TX completion-stream watchdog: last completion count and the clock it
      * advanced. In-flight frames with a frozen completion stream mean the
      * firmware stopped recycling TX descriptors - the RX watchdog cannot
@@ -50,6 +51,15 @@ static struct {
      * lost completions leak cookies even while the stream keeps advancing,
      * and a backlog that never drains must be reclaimed by a restart. */
     uint64_t tx_backlog_ms;
+    /* Success-drought watchdog: last SUCCESSFUL TX count and the clock it
+     * advanced. The firmware can keep releasing aged/failed completions
+     * (reason=CMD_REMOVE_AGED_FRAMES, tx_count=0) while it transmits nothing
+     * new, so tx_done keeps advancing and the completion-stream check above
+     * stays blind. A healthy engine under load always lands successes within
+     * milliseconds; frames in flight with no successful TX for a few seconds
+     * is a stuck firmware TX engine and must be restarted promptly. */
+    unsigned tx_succ_base;
+    uint64_t tx_succ_ms;
     /* Wake-policy apply mask (bit0 RX_WAKE, bit1 TX_WAKE, bit2 PSPOLL,
      * bit3 PS mode=0) and retry clock: the CONFIG burst can run the WMI
      * endpoint out of credits, so a failed send is retried after WPA. */
@@ -500,6 +510,24 @@ static int vdev_up(void) {
     p.cmd.vdev_assoc_id=s.aid; memcpy(p.cmd.vdev_bssid.addr,s.bss.bssid,6);
     return wcn_htc_wmi_send(&p,sizeof(p));
 }
+/* Host-originated uplink probe/keepalive. It must be the SAME frame class as
+ * wcn_sta_network_send(): plain non-QoS data with an LLC/SNAP body. The TCL
+ * ring runs Native-WiFi encapsulation, which carries the TID in the
+ * descriptor and forbids a QoS Control field in the frame (ath11k strips it
+ * from every QoS subtype before TCL, QoS-null included). A host-built
+ * QoS-null here wedged the firmware TQM whenever its 3 s tick landed inside
+ * a data burst - the periodic uplink freeze. The body is the IEEE
+ * local-experimental ethertype addressed to the AP itself: ACKed on the
+ * air, dropped by its stack, never forwarded. */
+static int probe_send(void) {
+    uint8_t f[40]={8,1};
+    if (wcn_wpa_established()) f[1]|=0x40; /* firmware adds CCMP */
+    memcpy(f+4,s.bss.bssid,6);memcpy(f+10,s.mac,6);memcpy(f+16,s.bss.bssid,6);
+    put16(f+22,(++s.seq&4095)<<4);
+    const uint8_t llc[]={0xaa,0xaa,3,0,0,0,0x88,0xb5};
+    memcpy(f+24,llc,sizeof(llc));
+    return wcn_dp_transmit(f,sizeof(f),s.lmac);
+}
 void wcn_sta_poll(void) {
     if (s.state==ASSOCIATED) {
         if (!wcn_dp_ready() || !wcn_wmi_ready()) { fail("controller-unavailable",0);return; }
@@ -541,6 +569,26 @@ void wcn_sta_poll(void) {
         }
         unsigned flight=wcn_dp_tx_packets()-comp;
         uint64_t frozen=now-s.tx_stall_ms;
+        /* Success-drought fast path. comp above counts failed completions too,
+         * so a firmware TX engine that ages every frame out untransmitted
+         * (tx_errors bursts, tx_count=0) keeps resetting tx_stall_ms and the
+         * staged rescue below never fires - the uplink stays dead until the
+         * client times out. Key a separate timer on SUCCESSFUL TX instead: no
+         * success for 4 s while frames are in flight is a stuck engine, not
+         * air congestion (a busy air still ACKs some frames), so restart now
+         * rather than waiting out the 10 s/24 s completion-stream ladder. */
+        unsigned succ=wcn_dp_tx_done();
+        if (succ!=s.tx_succ_base) { s.tx_succ_base=succ; s.tx_succ_ms=now; }
+        if (flight>=4 && now-s.tx_succ_ms>=4000) {
+            wcn_log("tx-stall success-drought flight=%u succ=%u err=%u ms=%llu\n",
+                    flight,succ,wcn_dp_tx_errors(),
+                    (unsigned long long)(now-s.tx_succ_ms));
+            /* Forensics before the restart wipes the rings: where exactly the
+             * firmware stopped (TCL fetch vs TQM drain) and what frame heads
+             * the stuck queue. Read-only. */
+            wcn_dp_wedge_dump();
+            fail("tx-stall",0); return;
+        }
         if (flight>=4) {
             if (!s.tx_backlog_ms) s.tx_backlog_ms=now;
             /* A healthy engine drains any backlog in milliseconds; one that
@@ -559,13 +607,10 @@ void wcn_sta_poll(void) {
             fail("tx-stall",0); return;
         }
         if (flight && !s.tx_probe_cookie && frozen>=8000) {
-            /* Stage 1: a fresh QoS-null frame. If it completes, the engine is
+            /* Stage 1: a fresh probe frame. If it completes, the engine is
              * alive and the stuck frame only lost its completion - the stream
              * re-arms above and no restart happens. */
-            uint8_t f[26]={0xc8,0x41};
-            memcpy(f+4,s.bss.bssid,6);memcpy(f+10,s.mac,6);memcpy(f+16,s.bss.bssid,6);
-            put16(f+22,(++s.seq&4095)<<4);
-            int c=wcn_dp_transmit(f,sizeof(f),s.lmac);
+            int c=probe_send();
             if (c>0) { s.tx_probe_cookie=(unsigned)c; s.tx_stall_stage=1; }
         }
         if (s.tx_probe_cookie && frozen>=16000) {
@@ -590,15 +635,15 @@ void wcn_sta_poll(void) {
          * seconds and the first downlink frames after a long park are lost
          * while it wakes. The trigger must NOT depend on RX silence: ambient
          * multicast keeps the RX watchdog re-armed forever while the
-         * firmware still parks. An unconditional QoS-null every 3s keeps
-         * real uplink activity on the air; its ACK also keeps the AP's
-         * station entry warm. */
+         * firmware still parks. A probe frame every 3s keeps real uplink
+         * activity on the air; its ACK also keeps the AP's station entry
+         * warm. Only an idle uplink needs it: when anything was sent since
+         * the last tick the air is already busy, and nothing host-made is
+         * injected into a running data flow. */
         if (wcn_wpa_established() && now>=s.probe_ms) {
             s.probe_ms=now+3000;
-            uint8_t f[26]={0xc8,0x41}; /* QoS-null (subtype 12), ToDS, protected */
-            memcpy(f+4,s.bss.bssid,6);memcpy(f+10,s.mac,6);memcpy(f+16,s.bss.bssid,6);
-            put16(f+22,(++s.seq&4095)<<4);
-            wcn_dp_transmit(f,sizeof(f),s.lmac);
+            if (wcn_dp_tx_packets()==s.probe_tx_base) probe_send();
+            s.probe_tx_base=wcn_dp_tx_packets();
         }
         ba_poll();
         if (s.state==FAILED) return;
@@ -650,6 +695,7 @@ void wcn_sta_poll(void) {
             s.tx_comp_base = wcn_dp_tx_completions();
             s.tx_stall_ms = kernel_tic_ms(0);
             s.tx_probe_cookie = 0; s.tx_stall_stage = 0; s.tx_backlog_ms = 0;
+            s.tx_succ_base = wcn_dp_tx_done(); s.tx_succ_ms = kernel_tic_ms(0);
             state(ASSOCIATED);
         }
         break;
@@ -904,6 +950,11 @@ int wcn_sta_network_send(const uint8_t *frame,unsigned bytes) {
     if (!wcn_sta_link_ready() || bytes<14 || bytes>1514 || memcmp(frame+6,s.mac,6)) return -1;
     /* EAPOL belongs to the supplicant, never accept a second VFS writer. */
     if (frame[12]==0x88 && frame[13]==0x8e) return -1;
+    /* Plain non-QoS data for ALL frames, unicast and group alike. The TCL
+     * ring runs Native-WiFi encapsulation: the TID travels in the descriptor
+     * and the frame must not carry a QoS Control field (ath11k strips it
+     * before TCL). A host-built QoS header wedges the firmware TQM on the
+     * first unicast frame, and APs drop group-addressed QoS frames (DHCP). */
     uint8_t f[1536]={8,0x41}; /* ToDS, protected; firmware adds CCMP. */
     memcpy(f+4,s.bss.bssid,6);memcpy(f+10,s.mac,6);memcpy(f+16,frame,6);
     put16(f+22,(++s.seq&4095)<<4);

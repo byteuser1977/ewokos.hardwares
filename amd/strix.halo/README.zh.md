@@ -21,6 +21,7 @@ Legacy BIOS 两条引导路径；真机默认使用 UEFI + ext3 根分区，QEMU
 | 存储 | NVMe（根分区 p2 ext3）；另有 SDHCI/RTS525A 读卡器 |
 | 网络 | RTL8125 2.5GbE + AQC113 10GbE；MT7925 Wi-Fi/BT |
 | 显示 | DCN35，GOP 帧缓冲，4K 扫描输出 |
+| 视频 | VCN 4.0.6：H.264/HEVC/VP9/AV1 硬件解码；H.264/HEVC/AV1 硬件编码（AV1 Main/Main10） |
 | 输入 | USB HID 键鼠（xHCI/UHCI） |
 | 固件 | UEFI（默认）或 Legacy BIOS |
 
@@ -35,7 +36,8 @@ kernel/               EwokOS 内核
   config.mk           内核配置
 system/               板级用户态与驱动
   libs/bsp/           板级 BSP：PCIe、NVMe/AHCI、xHCI、网卡、Wi-Fi/BT、
-                      DCN 显示、gfx1151 compute/G2D/G3D、NPU、音频
+                      DCN 显示、gfx1151 compute/G2D/G3D、VCN 视频编解码、
+                      NPU、音频
   libs/kuda/          gfx1151 的 KUDA BSP 后端（独占 + g2dd 通道）
                       与算子镜像构建入口
   libs/gfx1151compiler/ portablegl 的 gfx1151 预编译后端
@@ -172,6 +174,21 @@ make run-q35        # BIOS, -M q35
 make run-uefi-q35   # UEFI, -M q35
 make run-xhci       # xHCI 键鼠
 ```
+
+## 视频编解码
+
+VCN 4.0.6 由板级 BSP 直接驱动（`system/libs/bsp/src/bsp_amdgpu_gpu.c` 与
+`ac_vcn_*`），不依赖公共编解码框架分支。
+
+- **硬件解码：** H.264、HEVC Main/Main10、VP9（8-bit 与 P010 profile 2）、
+  AV1 Main/Main10；提供 packed NV12/P010 与 direct 零拷贝输出接口。
+- **硬件编码：** H.264 baseline、HEVC Main/Main10 固定 QP IDR/P；AV1 Main
+  8-bit（NV12）与 Main10（P010）key/P，硬件生成 OBU 指令、参考帧槽位、
+  order hint 与 refresh flags。
+- **验证状态：** 板上生成的 AV1 8-bit/10-bit 5 帧码流均通过 Linux
+  `ffmpeg`/`libdav1d` 全量解码；256x256 AV1 P 帧硬件耗时约 0.26–0.32 ms。
+  码率控制、B 帧及播放器/FFmpeg 编码接入仍记录在
+  `docs/driver-optimization-tasks.md`。
 
 ## GPU 与 LLM
 

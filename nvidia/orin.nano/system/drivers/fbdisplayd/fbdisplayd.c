@@ -243,10 +243,11 @@ int main(int argc, char** argv) {
     fbdisplayd.flush = flush;
     fbdisplayd.init = init;
     fbdisplayd.get_info = get_info;
-    /* No flush-rect hook on x86: partial dirty-rect pushes into the UC-
-       mapped scan-out leave the bottom-anchored regions (statusbar, dock
-       label strip) showing stale pixels. Always do a full-frame flush so
-       the whole panel is rewritten every repaint. */
+    /* Cacheable display canvas: push only the dirty rects with a CPU copy into
+       the NC scan-out. The generic rect hook first asks /dev/g2d; with VIC
+       disabled it latches unsupported once and every later rect (including a
+       cursor move) stays a small cached->NC copy instead of a full 4K flush. */
+    fbdisplayd_set_flush_rect(fbdisplayd_flush_rect_to);
 
     int ret = fbdisplayd_run(&fbdisplayd, mnt_point, 1024, 768,
             _conf_file, _display_index);

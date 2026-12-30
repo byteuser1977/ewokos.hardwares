@@ -15,8 +15,11 @@ void x86_pci_write16(uint8_t,uint8_t,uint8_t,uint8_t,uint16_t);
 """,
     "bsp/amdxdna_mailbox.h": """
 #include <stdint.h>
-typedef struct { int unused; } amdxdna_mailbox_t;
+#include <stdbool.h>
+typedef struct { int unused; uint8_t seq8; bool ready; bool bad; } amdxdna_mailbox_t;
 int amdxdna_mailbox_init(amdxdna_mailbox_t*,uintptr_t,uint32_t,uintptr_t,uint32_t,const uint32_t[16]);
+int amdxdna_mailbox_init_channel(amdxdna_mailbox_t*,uintptr_t,uint32_t,uintptr_t,uint32_t,
+    uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
 int amdxdna_mailbox_call(amdxdna_mailbox_t*,uint32_t,const uint32_t*,uint32_t,uint32_t*,uint32_t);
 """,
     "ewoksys/syscall.h": """
@@ -117,6 +120,16 @@ int amdxdna_mailbox_init(amdxdna_mailbox_t *m,uintptr_t regs,uint32_t rs,
     assert(regs == NPU_REG_VA && rs == REG_SIZE && sram == NPU_SRAM_VA && ss == SRAM_SIZE);
     assert(d[8] == 0x55504e5f);
     return bad_descriptor ? -1 : 0;
+}
+int amdxdna_mailbox_init_channel(amdxdna_mailbox_t *m, uintptr_t regs,
+        uint32_t rs, uintptr_t sram, uint32_t ss,
+        uint32_t ttr, uint32_t thr, uint32_t tb, uint32_t ts,
+        uint32_t rtr, uint32_t rhr, uint32_t rb, uint32_t rsz) {
+    (void)m;
+    assert(regs == NPU_REG_VA && rs == REG_SIZE && sram == NPU_SRAM_VA && ss == SRAM_SIZE);
+    (void)ttr; (void)thr; (void)tb; (void)ts;
+    (void)rtr; (void)rhr; (void)rb; (void)rsz;
+    return 0;
 }
 int amdxdna_mailbox_call(amdxdna_mailbox_t *m,uint32_t op,const uint32_t *request,
         uint32_t size,uint32_t *response,uint32_t capacity) {

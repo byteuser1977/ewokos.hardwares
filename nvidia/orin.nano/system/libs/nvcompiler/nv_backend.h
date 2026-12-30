@@ -46,6 +46,10 @@ struct nv_be_result {
 bool nv_lower_tex(nir_shader *nir, uint32_t *tex_mask, uint32_t tex_ssbo_base,
                   char *log, size_t logsz);
 
+/* Select the SASS target architecture (87 = GA10B default, 121 = GB10).  Must
+ * be called before nv_be_compile_compute*; resets the encoder/backend profile. */
+void nv_be_set_arch(int sm);
+
 /* nir_shader_compiler_options for the sm_87 target: the frontend lowers
  * against these.  NULL if the compiler cannot be initialised. */
 const struct nir_shader_compiler_options *nv_be_nir_options(void);

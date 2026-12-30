@@ -42,6 +42,9 @@ struct nv_cubin_kernel {
     uint32_t cbank0_size;
 };
 
+/* Select output target architecture (87 default, 121 = GB10/sm_121a). */
+void nv_cubin_set_target(int sm);
+
 /* Build a multi-kernel cubin: one .text.<name>/.nv.info.<name>/
  * .nv.constant0.<name>[/.nv.shared.<name>] per kernel, merged symtab and
  * .nv.info (REGCOUNT/FRAME_SIZE keyed by symbol index).  Same out/cap/return

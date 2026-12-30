@@ -48,6 +48,7 @@ NPU_FW_SRC = $(MAKEINC_DIR)/../firmware/npu
 QCA_FW_SRC = $(MAKEINC_DIR)/../firmware/qca
 WLAN_FW_SRC = $(MAKEINC_DIR)/../firmware/ath11k
 ADSP_FW_SRC = $(MAKEINC_DIR)/../firmware/adsp
+VPU_FW_SRC = $(MAKEINC_DIR)/../firmware/video
 # Optional DSP runtime, built only when explicitly requested. External QAIRT
 # headers/libraries are build inputs and are never added to this repository.
 QAIRT_NATIVE_BUILD_DIR ?= $(BUILD_DIR)/qairt-native
@@ -118,6 +119,14 @@ firmware_install:
 	@cp -p $(ADSP_FW_SRC)/RADS.bin $(ADSP_FW_SRC)/adspr.jsn \
 		$(ADSP_FW_SRC)/adspua.jsn $(ADSP_FW_SRC)/battmgr.jsn \
 		$(ADSP_FW_SRC)/cdspr.jsn $(TARGET_DIR)/etc/firmware/adsp/
+	@if [ ! -f "$(VPU_FW_SRC)/qcvss8280.mbn" ]; then \
+		echo "ERROR: $(VPU_FW_SRC)/qcvss8280.mbn missing"; \
+		echo "       see machines/qcom/8gen3/firmware/video/README.md"; \
+		exit 1; \
+	fi
+	@mkdir -p $(TARGET_DIR)/etc/firmware/video
+	@cp -p $(VPU_FW_SRC)/qcvss8280.mbn $(VPU_FW_SRC)/LICENSE.qcom \
+		$(TARGET_DIR)/etc/firmware/video/
 
 basic_sys: kernel_heads ewok_heads platform_headers firmware_install
 	rm -f $(BUILD_DIR)/lib/libbsp.a

@@ -172,6 +172,9 @@ static int net_dcntl(vdevice_t* dev, int from_pid, int cmd, proto_t *in, proto_t
         bsp_eth_poll();
         PF->addi(ret, bsp_eth_pending_rx());
         break;
+    case NETDEV_LINK_QUERY:
+        PF->addi(ret, (int)bsp_eth_link_gen());
+        break;
     case NETDEV_RX_BATCH_QUERY:
         PF->addi(ret, NETDEV_RX_BATCH_V1);
         break;

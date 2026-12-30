@@ -79,6 +79,8 @@ int gaokun_audio_wsa_enable(unsigned enable)
             if (!(control & 1) || error) rc = -1;
         }
     }
+    if (enable && !rc)
+        slog("8gen3-snd: WSA8835-v2 stereo PAs enabled\n");
     if (rc && enable) (void)gaokun_audio_wsa_enable(0);
     return rc;
 }

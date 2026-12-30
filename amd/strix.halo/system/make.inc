@@ -1,4 +1,4 @@
-export HW=x86
+export HW=strix.halo
 export ARCH=x86
 
 # Absolute path of this machine's system tree (for shared header lookups).

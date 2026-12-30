@@ -259,14 +259,21 @@ libbsp/bsp_pcie.c  cold-own: UPHY ctrl on -> PG on -> clk enable -> APB reset
                    C1/C8 window + BPMP resource IDs from tegra234.dtsi.
 drivers/pcied      C1 host-bus owner: cold-owns Key-E, enumerates the WiFi
                    card, publishes /dev/pcie0 snapshot (qcom ownership model).
+                   Optional: the endpoint drivers claim the controller
+                   themselves, exactly like drivers/net claims C8.
+libbsp/bsp_wifi.c  RTL8822CE stage 1: BAR2 map, 8/16/32 + DBI/MDIO access,
+                   8822C power sequence, EFUSE -> MAC, firmware download over
+                   the reserved-page TXBD path + on-chip DDMA.
 ```
 
 `bsp_pcie_cold_own` logs each stage (BPMP / appl-DBI / LTSSM) so a hardware
-bring-up failure can be pinned. **This path is hardware-unverified**: the IVC
-handshake, P2U calibration, DBI root-port init and LTSSM timing are taken
-from upstream `ivc.c` / `bpmp-tegra186.c` / `pcie-tegra194.c` /
-`phy-tegra194-p2u.c` but have not run on silicon. The inherit-UEFI Ethernet
-path remains the primary, lower-risk route.
+bring-up failure can be pinned. **It is hardware-verified on all three populated
+slots**: C8 (RTL8168 Ethernet, gen1 x1), C4/C7 (NVMe) and C1 (RTL8822CE,
+`link up (L0, data link layer up)`, gen1 x1). The two faults that used to kill
+C1 were the wrong APB reset id (121 = core 0, must be 122) and the Tegra194-style
+P2U tuning, which needs no programming on Tegra234 — see the WiFi section below.
+The inherit-UEFI route is *not* available after ExitBootServices: every PCIe
+power domain reads back off.
 
 ## NVMe storage (M.2 Key-M, PCIe C4)
 
@@ -334,25 +341,180 @@ large requests take the zero-copy paths, and verifies integrity in a separate
 untimed pass. `nvprobe` and `sdfsd` must not own the controller at the same time
 (nvprobe re-inits CC.EN); kill the sdfsd mount daemon before raw block tests.
 
-## WiFi: feasibility conclusion
+## WiFi (RTL8822CE, PCIe C1) — bring-up stages
 
-The Orin Nano Super ships an Azurewave AW-CB375NF (Realtek **RTL8822CE**,
-PCI ID `10ec:c822`, registers in BAR2) on PCIe C1; BT is on USB2. The
-original devkit has an empty Key-E slot.
+The Orin Nano Super ships a Realtek **RTL8822CE** (PCI ID `10ec:c822`, register
+window in **BAR2**, 64 KiB) on PCIe C1 / M.2 Key-E; BT hangs off USB2. The
+original devkit's Key-E slot is empty.
 
-**RTL8822CE is a softmac device.** The rtw88 driver (~167k lines whole tree,
-~30k+ for the 8822C PCIe subset) `depends on MAC80211`: scan / authentication
-/ association / 4-way handshake / key management all live in the host
-mac80211/cfg80211 stack, which **EwokOS does not have** (the qcom WCN6855 is
-fullmac ath11k — firmware does the MLME). There is no fullmac firmware for
-the RTL8822CE.
+RTL8822CE is **softmac**: scan / auth / association / 4-way handshake have to be
+driven by the host. EwokOS has no mac80211, but it already solves this for a
+softmac PCIe part — the MT7925 driver on `nvidia/dgx.spark` implements its own
+userland MLME + WPA2 and exposes the shared `/dev/wl0` protocol that `netd`,
+`xwifi` and `wificonf` use. The RTL8822CE port follows that shape, staged:
 
-So the PCIe foundation can *enumerate* the card (`pcied` does this), but a
-WiFi data path requires either porting mac80211+cfg80211 (not realistic) or
-writing a bare-metal 802.11 MLME against the rtw88 core (months, high risk).
-**Recommended alternatives:** a fullmac SDIO module (brcmfmac — firmware does
-the MLME) or an ESP32 SPI/UART coprocessor. WiFi is therefore deferred; the
-C1 PCIe bring-up is in place for whichever direction is chosen.
+| stage | content | status |
+| --- | --- | --- |
+| 1 | C1 controller, BAR2 window, 8/16/32-bit + DBI/MDIO access, chip ID, MAC power sequence, EFUSE → permanent MAC, firmware download, `/dev/wl0` skeleton | **board-verified** |
+| 2 | HDMA TXBD/RXBD rings, FIFO page split, H2C queue, 8822C MAC init, C2HEVT capability report | **board-verified** |
+| 3 | BB/AGC/RFK/RF-radio tables loaded, 3-wire RF read/write, 2.4G+5G channel set + LCK/IQK, 802.11 frames received, **active scan (probe requests) with an AP list on `/dev/wl0`** | **board-verified** |
+| 4 | open-system auth + association (`connect <ssid> [pass]`), WPA2-PSK 4-way handshake, hardware CCMP data path, netd integration (DHCP over WiFi) | **board-verified** |
+
+Board evidence (stage 1):
+
+- `pcied`/`wifiprobe attach`: link trains to **gen1 x1**, `10ec:c822 class
+  028000 @01:00.0 BAR2(64) size=10000 pci=40000000 phys=20a8000000 cmd=0006`.
+- `REG_SYS_CFG1 = 0x0c493d3d` → **cut D, 2T2R** (the RTL8822CE part).
+- EFUSE: 512-byte physical dump decoded to the 768-byte logical map, giving
+  **MAC `9c:c7:d3:89:b0:63`** (Realtek OUI), `rfe_option=1`, `crystal_cap=0x4a`,
+  `channel_plan=0x7f`, thermal meters `29/32`. The logical map's PCIe block at
+  `0x126` reads back `ec 10 22 c8 / 3b 1a 51 37`, identical to the config-space
+  vendor/device and subsystem IDs, which validates the header walk.
+- Firmware `rtw88/rtw8822c_fw.bin` (202,600 B) loads through the reserved-page
+  TXBD path + on-chip DDMA with checksum, and `REG_MCUFW_CTRL` reaches
+  **`0xc078` = FW_READY** → `firmware running (version 9.9.15)`.
+- `devcmd /dev/wl0 state` → `state=ready, mac_ready=true, fw_ready=true`.
+- Stage 2: rings for all eight TX queues + the 128-entry MPDU RX ring are
+  accepted by the MAC, `rtw_mac_init` leaves **REG_CR = 0xff** (HCI/protocol/
+  sched/TX/RX DMA and MAC TX/RX all enabled) with reserved-page boundary 1938
+  and 64 high-priority pages free; the H2C general-info and phydm packets are
+  **consumed** (REG_H2C_PKT_READADDR catches up to WRITEADDR), and the firmware
+  answers the C2HEVT mailbox with `hw cap hci=04 bw=07 ptcl=03 ant=2 nss=2`
+  (PCIe, 20/40/80 MHz, 2 antennas, 2 streams).
+PHY tables (stage 3): rtw88 keeps the BB/AGC/RF-radio values in *conditional*
+tables (if/elif/else over cut / interface / RFE / package, `rtw_parse_tbl_phy_cond`
+with the `rtw_phy_cond` bitfield layout). The selection is fixed for a given
+board, so `system/libs/bsp/tools/gen_rtw8822c_tables.py` replays that state
+machine offline and emits only the rows that reach hardware — 88,704 words
+become 5,685 (bb 1289, agc 450, rfk 2460, rfA 789, rfB 697) in
+`src/rtw8822c_tables.h`, and the driver needs no interpreter. Reception on air:
+after `phy_init` + `set_channel` the chip reports `rf18=0x030001` (2G band bits
+plus channel) and the MPDU ring delivers **real 802.11 frames** while hopping
+channels 1..11: beacons (`fc=0080`, 178–385 B), probe responses (`fc=0040`),
+action frames (`fc=00d0`) and data (`fc=4208` to the 01:80:c2 IEEE 802.1x group
+address), `polled=27 bad=0 tagerr=0`. `rf18` tracks the channel exactly
+(`0x030001`…`0x03000b`). Two RX-desc gotchas were needed to get there: the
+`DRV_INFO_SIZE` nibble counts **8-byte** units (using it raw points the callback
+into the PHY-status block, which looks like a constant repeating frame header),
+and `PKT_LEN` is already the body length (rtw88 sizes its skb as
+`pkt_len + pkt_offset`), so subtracting the offset truncates every frame.
+Scan on the board (`wland /dev/wl0`): `scan` hops channels 1..11 (200 ms dwell +
+one probe request per channel on the MGMT queue, port 0 MAC at 0x0610), and
+`list` returns the APs found in one pass.  Passive beacons alone gave 7 APs;
+with probe requests it finds **14** on 2.4 GHz alone, including ones that never
+beacon for us (`ZTE-64f55y-2.4G`, `QA-MER1`, `Xiaomi_portal认证网络` — UTF-8
+SSID decoded).  The 5 GHz branch (`_bb_5g` + band/RFSI bits in RF 0x18, e.g.
+`rf18=0x013124` for ch36 and `0x033184` for ch132) takes the full 1..13 + UNII
+sweep to **32 APs**, e.g. the same SSID `M` seen on ch1 (2.4G) and ch40 (5G) —
+e.g.
+`M 44:df:65:e1:4c:c3 rssi -38 ch1 WPA2/CCMP`, `JC-533A-001 3c:cd:57:f8:8c:ce
+-56 ch6`, `ROKID.GUEST/ TEST/ TC` on ch11 at -68..-70, plus two hidden-SSID
+BSSIDs. RSSI comes from the PHY status page (pwdb − 110), so it is approximate
+(no CCK-gain correction yet).
+Beacon/probe-response elements start at body offset **36** (24-byte header +
+8-byte timestamp + 2-byte interval + 2-byte capability) — using 40 silently
+yields no SSID, so a scan completes with `scan_ready=true` and an empty list. Verified:
+`bb 0x1d0c` goes `0x00010000 → 0x00410000` (the table's own value) and RF
+address 0 reads back `0x030000` on both paths, i.e. the SIPI 3-wire RF interface
+(0x1808 / 0x4108) works.
+
+Stage 4 (auth, WPA2-PSK, CCMP, netd): `connect <ssid> [pass]` runs open-system
+auth + association (RSN IE WPA2-PSK/CCMP in the assoc request) and then the
+EAPOL-Key 4-way handshake in `drivers/wlan/wpa.c` (PBKDF2-SHA1 PMK, HMAC-SHA1
+PRF/MIC, RFC 3394 GTK unwrap; primitives in `aes.c`/`pbkdf2.c`, validated
+against RFC 3394 / RFC 2202 / PBKDF2 test vectors).  Keys go into the MAC's
+security CAM (`bsp_wifi_install_key`, 8 dwords per entry via 0x670/0x674):
+pairwise PTK at entry 4, group GTK at entry `gtk_index` (key id from the EAPOL
+GTK KDE).  Data frames use the BE queue with the 8-byte CCMP header and
+`sec_type=3` so the MAC encrypts/appends the MIC; RX is decrypted by the MAC
+(CAM lookup) and converted FromDS 802.11 -> Ethernet into a 256-entry queue.
+`wland` implements the netd contract (batched `[u16 len][frame]` read/write,
+`NETDEV_RX_BATCH_QUERY`/`NETDEV_LINK_QUERY`, dcntl MAC/rx-pending/link-state,
+`check_poll_events`, `vfs_wakeup`) and a data thread that polls RX, drains the
+TX queue and handles deauth/disassoc from the AP.  Board result:
+`state=connected`, `conn_msg="connected WPA2-PSK CCMP ch 1 aid 4"` and, after
+`/bin/ipcserv /drivers/netd /dev/net1 /dev/wl0`, DHCP assigns `10.91.8.217/23`
+(gateway `10.91.8.1`) — plaintext and CCMP TX/RX both verified end to end.
+(Test credentials are not recorded in this repository.)
+
+Why management TX was stuck in the TX pages and never radiated (found during
+stage 4): the MAC accepted descriptors and allocated TX pages (`0x023C`
+EXTRA priority `avail` dropped from 64 to 26 after a scan, rtw88's
+`__rtw_mac_flush_prio_queue` criterion) but no frame completed.  The missing
+piece was the **WLAN-only coexistence init** (`rtw8822c_coex_cfg_init`,
+`coex_cfg_gnt_fix`, shared-antenna coex table `0x6C0/0x6C4=0x55555555`,
+`0x6C8=0xf0ffffff`, PTA/GNT bits, LTE-coex indirect registers) plus
+`rtw_sec_enable_sec_engine()` and the STA port's `REG_BCN_CTRL(0x550)=0x08`.
+With it, a scan's 38 probe requests allocate and release pages (`mg_pg`
+returns to 64), auth/assoc complete and the C2H TX report arrives.
+
+Further traps fixed on the way to a working WPA2 link:
+- `bsp_wifi_ww_mask/wl_mask` shift `val` left by the mask's low bit — pass the
+  unshifted value.  Passing `1<<9` for `REG_CR` bit9 (`SEC_ENGINE_EN`) wrote
+  zero; with the SEC engine off, installing the group CAM entry made the MAC
+  hang its RX path as soon as it tried to decrypt a multicast frame.
+- The RX ring keeps the 4-byte FCS; EAPOL parsing must strip it (otherwise the
+  EAPOL length field does not match and every M1 is rejected as malformed).
+- EAPOL frames must be sent as plain Data ToDS (24-byte header): QoS Data
+  without a WMM IE in the association was ACKed but not processed by the AP
+  (it kept retransmitting M1).
+- The PRF input is `label || 0x00 || data || counter` — the 0x00 separator
+  matters; omitting it yields a wrong PTK and the AP rejects M2.
+- The RSN IE echoed in M2 must be byte-identical to the association request's
+  RSN IE (hostapd deauthenticates with reason 2 otherwise).
+- `aes_key_unwrap` returns 0 on success; the plaintext length is `nlen-8`.
+
+Known gap: the firmware-driven IQK (`H2C_PKT_IQK` 0x0E) is issued and polled but
+returns `rpt_cip=00` instead of `0xAA`. rtw88 triggers it inside
+`rtw8822c_rfk_handshake()`, which uses the *register* H2C mailbox
+(HMEBOX0..3/REG_HMETFR) for `H2C_CMD_WIFI_CALIBRATION`, not the queue path
+implemented here. RX/TX and scanning work without it (32 APs, probe responses),
+so it is left as a documented gap.
+
+**Porting trap**: `rtw8822c.c` redefines a batch of `WLAN_*` constants that
+`mac.h` also defines with *different* values — PIFS `0x1C` vs `0x19`,
+RXFLTMAP1 `0xFFFF` vs `0x0FFF`, MAX_AGG/RTS_MAX_AGG `0x3f` vs `0x20`,
+PRE_TXCNT_TIME_TH `0x1E0` vs `0x1E4`, SIFS CCK_TRX `0x0A` vs `0x10`. Taking them
+from the wrong header compiles, boots and silently misconfigures the MAC, so the
+constant set must be resolved with `rtw8822c.c` in scope first.
+
+**Two C1 bring-up bugs found and fixed on the way** (both were fatal, not
+cosmetic):
+
+- `ORIN_C1_RESET_APB` was **121**, which is `TEGRA234_RESET_PEX0_CORE_0_APB`.
+  The PEX0 APB resets start at 121 = core 0, so C1's APB stayed in reset and
+  every appl register read took an EL3 RAS fault (`Error response from slave`
+  at `0x141000d0`, core powered off). C1 is **122**.
+- The Tegra194-style P2U lane tuning inherited from `bsp_pcie_cold_own()` is a
+  no-op on Tegra234 (mainline has no clocks/resets/phy-ops for the `p2u` nodes)
+  and its access to `p2u_hsio_3` faulted the same way. It is now gated per
+  controller (`p2u_tune`): kept for C4/C7/C8 where it is known to work, skipped
+  for C1.
+- The C2HEVT capability request must be **pending before** the image boots:
+  rtw88 writes `REG_C2HEVT = C2H_HW_FEATURE_DUMP` between MAC power-on and the
+  download, and the CPU answers while it starts. Triggering it after the
+  firmware is already running never answers (measured: the register keeps
+  reading back 0xfd). Hence `bsp_wifi_hw_request()` / `bsp_wifi_hw_features()`.
+- `rtw8822c_mac_init`'s fast-EDCA thresholds are all `0x06`
+  (`FAST_EDCA_{VO,VI,BE,BK}_TH`); transcribing them by eye gave wrong values
+  that still "worked", so the whole constant set is now extracted from the
+  rtw88 headers rather than retyped.
+- Measured: UEFI leaves **all** PCIe power domains off after ExitBootServices
+  (`PCIEX1A/4BB/8B` report `state=0`), so there is no firmware link state to
+  inherit; `bsp_pcie_inherit()` now asks BPMP for the domain state before it
+  maps anything, and then lets a later process reuse a link an earlier one
+  trained (probe → daemon without re-powering the slot).
+
+Tools: `wifiprobe pg|bpmp|appl|applw|attach|dump|power|efuse|dbi|fw|feat|rx|all`
+(one hardware layer per stage, so a fault names its cause; `feat` reads the
+C2HEVT capability report, `rx` runs rings + MAC init + H2C + an RX drain) and
+`wland /dev/wl0` (`state`, `scan`, `list`, `info`, `reg <hex>`, `efuse`). Neither is started by
+`init`: the slot is owned exclusively, and until the data path exists `netd`
+must not attach to `/dev/wl0`.
+
+Firmware: `system/firmware/rtw8822c_fw.bin` (linux-firmware `rtw88/`, binary-only
+under `LICENSE.realtek`) is installed to `/usr/lib/firmware/rtw88/`; the efi
+packer needs it listed in `TASK_FILES` for RAMFS test images.
 
 ## Peripheral drivers (I2C / GPIO / SDHCI / USB)
 

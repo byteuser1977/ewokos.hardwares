@@ -111,6 +111,81 @@ static vdevice_t *_snd_dev;
  * must re-issue vfs_wakeup even without new drain progress. */
 static bool _snd_writer_parked = false;
 
+/* ---- input (DMIC) stream front end ------------------------------------ */
+
+/* The capture side mirrors the qemu snd contract (CTRL_PCM_DEV_HW_IN /
+ * PRPARE_IN / START_IN / BUF_AVAIL_IN + read) over the fixed 48 kHz / S16_LE
+ * / stereo DMIC graph.  The feeder thread drains the backend slots into this
+ * ring under _snd_lock; read() is the only consumer.  Only the graph's
+ * native format is accepted, like the playback path accepts any client
+ * format by converting to the same fixed DSP format. */
+typedef struct
+{
+    struct pcm_config pcm_cfg;
+    uint32_t frame_bytes;
+    uint32_t period_bytes;
+    uint32_t buffer_bytes;
+    bool configured;
+    bool prepared;
+    bool started;
+    int last_error;
+    uint8_t *ring;
+    uint32_t ring_bytes;
+    uint32_t ring_rd;
+    uint32_t ring_wr;
+    uint32_t ring_used;
+} snd_in_t;
+
+static snd_in_t _in;
+
+static void in_ring_reset(void)
+{
+    _in.ring_rd = 0;
+    _in.ring_wr = 0;
+    _in.ring_used = 0;
+}
+
+static uint32_t in_ring_space(void)
+{
+    if (_in.ring_bytes <= _in.ring_used)
+        return 0;
+    return _in.ring_bytes - _in.ring_used;
+}
+
+static void in_ring_consume(uint32_t size)
+{
+    if (size > _in.ring_used)
+        size = _in.ring_used;
+    _in.ring_rd = (_in.ring_rd + size) % _in.ring_bytes;
+    _in.ring_used -= size;
+}
+
+static void snd_input_reset(void)
+{
+    _in.prepared = false;
+    _in.started = false;
+    in_ring_reset();
+}
+
+static void snd_input_release(bool reset_config)
+{
+    snd_input_reset();
+    if (!reset_config)
+        return;
+    if (_in.ring != NULL)
+    {
+        free(_in.ring);
+        _in.ring = NULL;
+    }
+    memset(&_in.pcm_cfg, 0, sizeof(_in.pcm_cfg));
+    _in.ring_bytes = 0;
+    _in.frame_bytes = 0;
+    _in.period_bytes = 0;
+    _in.buffer_bytes = 0;
+    _in.configured = false;
+    _in.last_error = 0;
+}
+
 /* Linear-interpolation resampler to the fixed 48 kHz DSP rate.  prev is the
  * last source frame of the previous chunk, rel is the 32.32 source position
  * of the next output frame relative to prev. */
@@ -122,6 +197,14 @@ static struct
     uint64_t step;
 } _rs;
 static int16_t _rs_out[SND_OUT_CAPACITY * 2];
+/* Resampled output is accumulated here and only handed to the DSP as complete
+ * 8192-byte periods.  The AudioReach PCM sink is configured with an 8192-byte
+ * buffer; feeding it arbitrary shorter lengths (8000/8004/tiny resampler
+ * tails) delays buffer completions badly enough that a client's 2 s write
+ * wait expires and playback aborts.  A sub-period tail at end of stream is
+ * simply dropped when the stream is reset. */
+static uint8_t _rs_stage[GK_AUDIO_PERIOD_BYTES * 2];
+static uint32_t _rs_stage_len;
 
 static inline int snd_owner_pid(int pid)
 {
@@ -236,6 +319,7 @@ static uint32_t audio_pcm_ring_capacity_bytes(uint32_t buffer_bytes, uint32_t fr
 
 static void rs_reset(int rate)
 {
+    _rs_stage_len = 0;
     _rs.primed = false;
     _rs.rel = 0;
     _rs.prev[0] = _rs.prev[1] = 0;
@@ -332,6 +416,7 @@ static int snd_stop_and_release(bool reset_config)
     _snd.started = false;
     _snd.stopping = false;
     _snd.stop_ticket = 0;
+    snd_input_release(reset_config);
     if (reset_config)
     {
         _snd.configured = false;
@@ -347,6 +432,82 @@ static int snd_stop_and_release(bool reset_config)
         _snd.pcm_ring_bytes = 0;
         audio_pcm_ring_reset();
     }
+    return 0;
+}
+
+static int snd_hw_params_input(const struct pcm_config *cfg)
+{
+    uint32_t frame_size = 4;
+    uint32_t period_bytes;
+    uint32_t buffer_bytes;
+    uint32_t ring_bytes;
+    uint8_t *ring;
+
+    /* The DMIC graph is fixed at 48 kHz / S16_LE / stereo (VA decimators
+     * 48 kHz, 16-bit PCM).  Unlike playback there is no capture resampler
+     * yet, so only the graph format is accepted. */
+    if (cfg->rate != (int)GK_AUDIO_RATE || cfg->bit_depth != 16 ||
+        cfg->channels != (int)GK_AUDIO_CHANNELS ||
+        cfg->period_size <= 0 || cfg->period_count <= 0 ||
+        cfg->period_size > 1000000 || cfg->period_count > 1000)
+    {
+        slog("8gen3-snd: input supports only 2ch/16bit/48000Hz "
+             "(got %dch/%dbit/%dHz)\n",
+             cfg->channels, cfg->bit_depth, cfg->rate);
+        return -1;
+    }
+
+    period_bytes = (uint32_t)cfg->period_size * frame_size;
+    buffer_bytes = period_bytes * (uint32_t)cfg->period_count;
+    if (period_bytes == 0 || buffer_bytes == 0)
+        return -1;
+
+    snd_input_release(true);
+    ring_bytes = audio_pcm_ring_capacity_bytes(buffer_bytes, frame_size);
+    ring = (uint8_t *)malloc(ring_bytes);
+    if (ring == NULL)
+        return -1;
+
+    _in.ring = ring;
+    _in.ring_bytes = ring_bytes;
+    in_ring_reset();
+    memcpy(&_in.pcm_cfg, cfg, sizeof(*cfg));
+    _in.frame_bytes = frame_size;
+    _in.period_bytes = period_bytes;
+    _in.buffer_bytes = buffer_bytes;
+    _in.configured = true;
+    _in.prepared = false;
+    _in.started = false;
+    _in.last_error = 0;
+    return 0;
+}
+
+static int snd_prepare_input_stream(void)
+{
+    if (!_in.configured)
+    {
+        slog("8gen3-snd: snd_prepare_input_stream: stream not configured\n");
+        return -1;
+    }
+    if (_in.prepared)
+        return 0;
+    if (audio_backend_failed())
+        return -1;
+    in_ring_reset();
+    _in.started = false;
+    _in.prepared = true;
+    return 0;
+}
+
+static int snd_start_input_stream(void)
+{
+    if (!_in.prepared)
+        return -1;
+    if (_in.started)
+        return 0;
+    if (audio_backend_failed())
+        return -1;
+    _in.started = true;
     return 0;
 }
 
@@ -462,37 +623,91 @@ static bool sound_feed_locked(void)
         return consumed;
     }
 
-    while (audio_backend_can_write() && audio_pcm_ring_pending_bytes() >= frame_bytes)
     {
-        uint32_t out_frames = 0;
-        uint32_t in_frames = 0;
-        uint64_t written;
-
-        while (out_frames < SND_OUT_FRAMES && audio_pcm_ring_pending_bytes() >= frame_bytes)
+        while (audio_backend_can_write())
         {
-            uint8_t raw[8];
-            int16_t cur[2];
-            uint32_t rd = _snd.pcm_ring_rd;
+            while (_rs_stage_len < GK_AUDIO_PERIOD_BYTES &&
+                   audio_pcm_ring_pending_bytes() >= frame_bytes)
+            {
+                uint32_t out_frames = 0;
+                uint32_t in_frames = 0;
 
-            for (uint32_t i = 0; i < frame_bytes; i++)
-                raw[i] = _snd.pcm_ring[(rd + i) % _snd.pcm_ring_bytes];
-            snd_decode_frame(raw, cur);
-            audio_pcm_ring_consume_bytes(frame_bytes);
-            in_frames++;
-            rs_push(cur, &out_frames);
-        }
-        if (out_frames == 0)
-        {
-            if (in_frames == 0)
+                while (out_frames < SND_OUT_FRAMES &&
+                       audio_pcm_ring_pending_bytes() >= frame_bytes)
+                {
+                    uint8_t raw[8];
+                    int16_t cur[2];
+                    uint32_t rd = _snd.pcm_ring_rd;
+
+                    for (uint32_t i = 0; i < frame_bytes; i++)
+                        raw[i] = _snd.pcm_ring[(rd + i) % _snd.pcm_ring_bytes];
+                    snd_decode_frame(raw, cur);
+                    audio_pcm_ring_consume_bytes(frame_bytes);
+                    in_frames++;
+                    rs_push(cur, &out_frames);
+                }
+                if (out_frames == 0)
+                {
+                    if (in_frames == 0)
+                        break;
+                    continue;
+                }
+                uint32_t bytes = out_frames * 4U;
+                memcpy(_rs_stage + _rs_stage_len, _rs_out, bytes);
+                _rs_stage_len += bytes;
+            }
+            if (_rs_stage_len < GK_AUDIO_PERIOD_BYTES)
                 break;
-            continue;
+            uint64_t written = audio_backend_write(_rs_stage, GK_AUDIO_PERIOD_BYTES);
+            if (written != GK_AUDIO_PERIOD_BYTES)
+                break;
+            consumed = true;
+            if (_rs_stage_len > GK_AUDIO_PERIOD_BYTES)
+            {
+                memmove(_rs_stage, _rs_stage + GK_AUDIO_PERIOD_BYTES,
+                        _rs_stage_len - GK_AUDIO_PERIOD_BYTES);
+                _rs_stage_len -= GK_AUDIO_PERIOD_BYTES;
+            }
+            else
+                _rs_stage_len = 0;
         }
-        written = audio_backend_write(_rs_out, (uint64_t)out_frames * 4U);
-        if (written == 0)
-            break;
-        consumed = true;
     }
     return consumed;
+}
+
+/* Feeder-side capture drain: move completed DSP periods into the client
+ * capture ring.  Called with _snd_lock held; audio_backend_capture_read() is
+ * the feeder-exclusive capture path (it also re-arms the idle stop timer). */
+static bool sound_capture_feed_locked(void)
+{
+    bool got = false;
+
+    if (!_in.configured || !_in.started || _in.ring == NULL)
+        return false;
+    for (unsigned n = 0; n < 4; n++)
+    {
+        uint32_t space = in_ring_space();
+        uint32_t contig;
+        uint64_t bytes;
+
+        if (space < _in.frame_bytes)
+            break;
+        contig = _in.ring_bytes - _in.ring_wr;
+        if (contig > space)
+            contig = space;
+        contig -= contig % _in.frame_bytes;
+        if (contig == 0)
+            break;
+        bytes = audio_backend_capture_read(_in.ring + _in.ring_wr, contig);
+        if (bytes == 0)
+            break;
+        if (bytes > contig)
+            bytes = contig;
+        _in.ring_wr = (_in.ring_wr + (uint32_t)bytes) % _in.ring_bytes;
+        _in.ring_used += (uint32_t)bytes;
+        got = true;
+    }
+    return got;
 }
 
 static void *sound_feeder_thread(void *arg)
@@ -503,6 +718,7 @@ static void *sound_feeder_thread(void *arg)
     while (true)
     {
         bool wake_writer = false;
+        bool wake_reader = false;
         bool consumed;
         uint32_t sleep_us;
 
@@ -552,6 +768,8 @@ static void *sound_feeder_thread(void *arg)
         consumed = sound_feed_locked();
         if (consumed)
             wake_writer = true;
+        if (sound_capture_feed_locked())
+            wake_reader = true;
 
         /* A parked writer sleeps in vfsd and depends on us for the wakeup.
          * Re-issue it as soon as the ring has room, or when the stream left
@@ -564,7 +782,8 @@ static void *sound_feeder_thread(void *arg)
         if (wake_writer)
             _snd_writer_parked = false;
 
-        if (consumed || wake_writer || audio_pcm_ring_pending_bytes() != 0)
+        if (consumed || wake_writer || wake_reader ||
+            audio_pcm_ring_pending_bytes() != 0 || _in.ring_used != 0)
         {
             idle_us = SND_FEED_IDLE_US;
             sleep_us = SND_FEED_IDLE_US;
@@ -579,6 +798,8 @@ static void *sound_feeder_thread(void *arg)
 
         if (wake_writer && _snd_dev != NULL)
             vfs_wakeup(_snd_dev->mnt_info.node, VFS_EVT_WR);
+        if (wake_reader && _snd_dev != NULL)
+            vfs_wakeup(_snd_dev->mnt_info.node, VFS_EVT_RD);
         usleep(sleep_us);
     }
     return NULL;
@@ -703,19 +924,53 @@ static int snd_write(vdevice_t *dev, int fd, int from_pid, fsinfo_t *info,
 static int snd_read(vdevice_t *dev, int fd, int from_pid, fsinfo_t *info,
                     void *buf, int size, off_t offset, void *p)
 {
+    uint32_t take, first;
+    uint8_t *dst = (uint8_t *)buf;
+
     UNUSED(dev);
     UNUSED(fd);
-    UNUSED(from_pid);
     UNUSED(info);
-    UNUSED(buf);
-    UNUSED(size);
     UNUSED(offset);
     UNUSED(p);
 
-    /* No capture path on this board: the WSA883x amps are output-only, so
-     * there is no input stream to configure - exactly like the reference
-     * device when it reports zero input streams. */
-    return -1;
+    if (dst == NULL || size <= 0)
+        return -1;
+    from_pid = snd_owner_pid(from_pid);
+    pthread_mutex_lock(&_snd_lock);
+    if (!_in.configured || _snd.occupied_pid != from_pid)
+    {
+        pthread_mutex_unlock(&_snd_lock);
+        return -1;
+    }
+    /* Like the qemu snd contract: the first read after HW_IN prepares and
+     * starts the input stream; CTRL_PCM_DEV_START_IN is the explicit path. */
+    if (!_in.prepared && snd_prepare_input_stream() != 0)
+    {
+        pthread_mutex_unlock(&_snd_lock);
+        return -1;
+    }
+    if (!_in.started && snd_start_input_stream() != 0)
+    {
+        pthread_mutex_unlock(&_snd_lock);
+        return -1;
+    }
+    if (_in.ring_used == 0)
+    {
+        pthread_mutex_unlock(&_snd_lock);
+        return VFS_ERR_RETRY;
+    }
+    take = (uint32_t)size;
+    if (take > _in.ring_used)
+        take = _in.ring_used;
+    first = _in.ring_bytes - _in.ring_rd;
+    if (first > take)
+        first = take;
+    memcpy(dst, _in.ring + _in.ring_rd, first);
+    if (take > first)
+        memcpy(dst + first, _in.ring, take - first);
+    in_ring_consume(take);
+    pthread_mutex_unlock(&_snd_lock);
+    return (int)take;
 }
 
 static uint32_t snd_check_poll_events(vdevice_t *dev, int fd, int from_pid, fsinfo_t *info, void *p)
@@ -732,6 +987,8 @@ static uint32_t snd_check_poll_events(vdevice_t *dev, int fd, int from_pid, fsin
     if (_snd.configured && _snd.frame_bytes != 0 &&
         audio_pcm_ring_avail_bytes() >= _snd.frame_bytes)
         events = VFS_EVT_WR;
+    if (_in.configured && _in.ring_used != 0)
+        events |= VFS_EVT_RD;
     pthread_mutex_unlock(&_snd_lock);
     return events;
 }
@@ -745,7 +1002,11 @@ static int snd_dcntl(vdevice_t *dev, int from_pid, int cmd, proto_t *in, proto_t
     UNUSED(p);
 
     pthread_mutex_lock(&_snd_lock);
-    if (_snd.occupied_pid != snd_owner_pid(from_pid))
+    /* Volume get/set are global mixer controls: callers such as keysd use
+     * dev_cntl() without opening the PCM device, so they are not subject to
+     * the single-client ownership check below. */
+    if (cmd != CTRL_SND_SET_VOLUME && cmd != CTRL_SND_GET_VOLUME &&
+        _snd.occupied_pid != snd_owner_pid(from_pid))
     {
         pthread_mutex_unlock(&_snd_lock);
         return -1;
@@ -773,21 +1034,20 @@ static int snd_dcntl(vdevice_t *dev, int from_pid, int cmd, proto_t *in, proto_t
     case CTRL_PCM_DEV_HW_IN:
         memset(&cfg, 0, sizeof(cfg));
         proto_read_to(in, &cfg, sizeof(cfg));
-        slog("8gen3-snd: no input stream for %dch/%dbit/%dHz\n",
-             cfg.channels, cfg.bit_depth, cfg.rate);
-        result = -1;
+        result = snd_hw_params_input(&cfg);
         break;
     case CTRL_PCM_DEV_HW_FREE_IN:
+        snd_input_release(true);
         result = 0;
         break;
     case CTRL_PCM_DEV_PRPARE_IN:
-        result = -1;
+        result = snd_prepare_input_stream();
         break;
     case CTRL_PCM_BUF_AVAIL_IN:
-        result = 0;
+        result = _in.configured ? (int)_in.ring_used : -1;
         break;
     case CTRL_PCM_DEV_START_IN:
-        result = -1;
+        result = snd_start_input_stream();
         break;
     case CTRL_SND_SET_VOLUME:
         result = proto_read_int(in);
@@ -833,6 +1093,12 @@ static int snd_loop_step(vdevice_t *dev, void *p)
                 audio_pcm_ring_avail_bytes() >= _snd.frame_bytes;
     if (busy && _snd_dev != NULL)
         vfs_wakeup(dev->mnt_info.node, VFS_EVT_WR);
+    if (_in.configured && _in.ring_used != 0)
+    {
+        busy = true;
+        if (_snd_dev != NULL)
+            vfs_wakeup(dev->mnt_info.node, VFS_EVT_RD);
+    }
     pthread_mutex_unlock(&_snd_lock);
 
     if (busy)

@@ -19,9 +19,20 @@ harness = r'''
 #include <string.h>
 #include <x86_platform.h>
 #define SYS_GET_SYS_INFO 1
+#define FS_FULL_NAME_MAX 128
+typedef struct { char desc[64]; } mount_t;
+static bool mount_nvme;
 static sys_info_t _sys_info;
 x86_platform_data_t x86_platform_data;
 static bool query_failed;
+static int vfs_get_mount_by_fname(const char *fname, mount_t *mnt, char *dev, int size) {
+    assert(strcmp(fname, "/") == 0);
+    if (!mount_nvme) return -1;
+    memset(mnt, 0, sizeof(*mnt));
+    strcpy(mnt->desc, "rootfs:nvme");
+    if (dev && size > 0) dev[0] = 0;
+    return 0;
+}
 static uintptr_t syscall2(int n, uintptr_t p, uintptr_t bytes) {
     assert(n == SYS_GET_SYS_INFO && bytes == sizeof(_sys_info));
     if (query_failed) return (uintptr_t)-1;
@@ -46,6 +57,9 @@ int main(void) {
     }
     assert(sd_boot_backend(X86_BOOT_STORAGE_NVME) == 0 && !nvme_data_disk_allowed());
     assert(sd_boot_backend(X86_BOOT_STORAGE_ATA) == 0);
+    mount_nvme = true;
+    assert(!nvme_data_disk_allowed());
+    mount_nvme = false;
     query_failed = true;
     assert(!nvme_data_disk_allowed());
     puts("PASS: boot storage publication/RAM/ATA/AHCI data/NVMe root refusal/query failure (host simulation)");

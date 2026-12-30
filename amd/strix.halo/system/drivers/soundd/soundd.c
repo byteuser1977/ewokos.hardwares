@@ -67,8 +67,11 @@ static void sound_zero(uint8_t *dst, uint32_t bytes) {
 #endif
     memset(dst, 0, bytes);
 }
-#define HDA_VA_ALC 0x8200D00000ULL
-#define HDA_VA_HDMI 0x8200D10000ULL
+#define HDA_VA_BASE   0x8200F00000ULL
+#define HDA_VA_STRIDE 0x10000ULL
+#define HDA_MAX_CAND  8u
+#define PCI_CLASS_MULTIMEDIA 0x04u
+#define PCI_SUBCLASS_AUDIO   0x03u
 #define HDA_GCAP 0x00
 #define HDA_GCTL 0x08
 #define HDA_STATESTS 0x0e
@@ -186,40 +189,42 @@ static void wr32(volatile uint8_t *r, uint32_t off, uint32_t v) {
 }
 
 typedef struct {
-    uint16_t vendor;
-    uint16_t device;
-    uint8_t *ob;
-    uint8_t *od;
-    uint8_t *of;
-    uint64_t *bar;
-} hda_pci_ctx_t;
+    uint8_t bus, dev, fn;
+    uint16_t vendor, device;
+    uint64_t bar;
+} hda_cand_t;
 
-static int hda_pci_match(const x86_pci_dev_t* d, void* p) {
-    hda_pci_ctx_t* c = (hda_pci_ctx_t*)p;
-    if(d->vendor != c->vendor || d->device != c->device)
+typedef struct {
+    hda_cand_t* cands;
+    uint32_t count;
+    uint32_t cap;
+} hda_scan_t;
+
+static int hda_pci_collect(const x86_pci_dev_t* d, void* p) {
+    hda_scan_t* c = (hda_scan_t*)p;
+    if(c->count >= c->cap)
+        return 1;
+    uint32_t cls = x86_pci_read32(d->bus, d->dev, d->fn, 8);
+    if((cls >> 16) != ((PCI_CLASS_MULTIMEDIA << 8) | PCI_SUBCLASS_AUDIO))
         return 0;
     uint32_t cmd = x86_pci_read32(d->bus, d->dev, d->fn, 4);
     x86_pci_write16(d->bus, d->dev, d->fn, 4, (uint16_t)(cmd | 0x0406u));
     uint32_t lo = x86_pci_read32(d->bus, d->dev, d->fn, 0x10);
     if(lo & 1u)
-        return -1;
-    *c->ob = d->bus;
-    *c->od = d->dev;
-    *c->of = d->fn;
-    *c->bar = lo & ~0xfu;
-    return 2;
-}
-
-static int pci_find_hda(uint16_t vendor, uint16_t device,
-        uint8_t *ob, uint8_t *od, uint8_t *of, uint64_t *bar) {
-    hda_pci_ctx_t c;
-    c.vendor = vendor;
-    c.device = device;
-    c.ob = ob;
-    c.od = od;
-    c.of = of;
-    c.bar = bar;
-    return x86_pci_walk(hda_pci_match, &c) == 2 ? 0 : -1;
+        return 0;
+    uint64_t bar = lo & ~0xfu;
+    if((lo & 0x6u) == 0x4u)
+        bar |= (uint64_t)x86_pci_read32(d->bus, d->dev, d->fn, 0x14) << 32;
+    if(bar == 0)
+        return 0;
+    hda_cand_t* h = &c->cands[c->count++];
+    h->bus = d->bus;
+    h->dev = d->dev;
+    h->fn = d->fn;
+    h->vendor = d->vendor;
+    h->device = d->device;
+    h->bar = bar;
+    return 0;
 }
 static int hda_reset(volatile uint8_t *r) {
     uint32_t g = rd32(r, HDA_GCTL);
@@ -374,6 +379,165 @@ static uint32_t hda_verb16(uint16_t verb, uint8_t node, uint16_t parm) {
     return resp;
 }
 
+typedef struct {
+    uint8_t dac;
+    uint8_t pin;
+    uint8_t sel;
+} hda_path_t;
+
+static uint8_t _hda_fg = 1;
+static hda_path_t _hda_spk = { 0x03, 0x17, 1 };
+static hda_path_t _hda_hp = { 0x02, 0x21, 0 };
+static hda_path_t _hda_hdmi = { 0x02, 0x03, 0 };
+static int _hda_topo_ready;
+
+static int hda_get_conn_list(uint8_t node, uint8_t *out, int cap) {
+    uint32_t len = hda_parm(node, 0x0e);
+    if(len == 0xffffffffu)
+        return -1;
+    if(len & 0x80u)
+        return 0;              /* long-form entries are not used by these codecs */
+    int n = (int)(len & 0x7fu);
+    if(n > cap)
+        n = cap;
+    for(int i = 0; i < n; i += 4) {
+        uint32_t v = hda_verb(0x0f02u, node, (uint8_t)i);
+        if(v == 0xffffffffu)
+            return -1;
+        for(int j = 0; j < 4 && i + j < n; j++)
+            out[i + j] = (uint8_t)((v >> (j * 8)) & 0xffu);
+    }
+    return n;
+}
+
+static int hda_find_fg(uint8_t *fg) {
+    uint32_t root = hda_parm(0, 0x04);
+    if(root == 0xffffffffu)
+        return -1;
+    int start = (int)((root >> 16) & 0xffu);
+    int count = (int)(root & 0xffu);
+    if(start == 0 || count <= 0)
+        return -1;
+    *fg = (uint8_t)start;
+    return 0;
+}
+
+static int hda_widget_type(uint8_t node) {
+    uint32_t cap = hda_parm(node, 0x09);
+    if(cap == 0xffffffffu)
+        return -1;
+    return (int)((cap >> 20) & 0x0fu);
+}
+
+static int hda_find_pin(uint8_t fg, int want_dev, uint8_t *pin) {
+    uint32_t sub = hda_parm(fg, 0x04);
+    if(sub == 0xffffffffu)
+        return -1;
+    int start = (int)((sub >> 16) & 0xffu);
+    int count = (int)(sub & 0xffu);
+    uint8_t list[16];
+    for(int n = start; n < start + count; n++) {
+        uint8_t node = (uint8_t)n;
+        if(hda_widget_type(node) != 4)
+            continue;
+        uint32_t dc = hda_verb(0x0f1cu, node, 0);
+        if(dc == 0xffffffffu)
+            continue;
+        int conn = (int)((dc >> 30) & 0x03u);
+        int dev = (int)((dc >> 20) & 0x0fu);
+        if(dev != want_dev || conn == 1)
+            continue;
+        if(hda_get_conn_list(node, list, (int)sizeof(list)) <= 0)
+            continue;
+        *pin = node;
+        return 0;
+    }
+    return -1;
+}
+
+static int hda_pin_dac(uint8_t pin, uint8_t skip_dac, uint8_t *dac, uint8_t *sel) {
+    uint8_t list[16];
+    int n = hda_get_conn_list(pin, list, (int)sizeof(list));
+    if(n <= 0)
+        return -1;
+    for(int i = 0; i < n; i++) {
+        if(list[i] == skip_dac)
+            continue;
+        if(hda_widget_type(list[i]) == 0) {
+            *dac = list[i];
+            *sel = (uint8_t)i;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int hda_find_hdmi_path(uint8_t fg, hda_path_t *p) {
+    uint32_t sub = hda_parm(fg, 0x04);
+    if(sub == 0xffffffffu)
+        return -1;
+    int start = (int)((sub >> 16) & 0xffu);
+    int count = (int)(sub & 0xffu);
+    int dac = -1, pin = -1;
+    for(int n = start; n < start + count; n++) {
+        uint8_t node = (uint8_t)n;
+        int type = hda_widget_type(node);
+        if(type == 0 && dac < 0)
+            dac = n;
+        if(type == 4 && pin < 0) {
+            uint32_t dc = hda_verb(0x0f1cu, node, 0);
+            if(dc == 0xffffffffu || ((dc >> 30) & 0x03u) != 1)
+                pin = n;
+        }
+    }
+    if(dac < 0 || pin < 0)
+        return -1;
+    p->dac = (uint8_t)dac;
+    p->pin = (uint8_t)pin;
+    p->sel = 0;
+    return 0;
+}
+
+static void hda_load_topology(void) {
+    if(_hda_topo_ready)
+        return;
+    _hda_topo_ready = 1;
+    uint8_t fg = 1;
+    if(hda_find_fg(&fg) == 0) {
+        _hda_fg = fg;
+    }
+    if(_hdmi) {
+        hda_path_t p = _hda_hdmi;
+        if(hda_find_hdmi_path(_hda_fg, &p) == 0) {
+            /* Prefer a converter paired with the selected pin (DAC = pin-1). */
+            if(p.pin > 1 && hda_widget_type((uint8_t)(p.pin - 1u)) == 0)
+                p.dac = (uint8_t)(p.pin - 1u);
+            _hda_hdmi = p;
+        }
+        slog("soundd: hdmi topology fg=%02x conv=%02x pin=%02x\n",
+                (unsigned)_hda_fg, (unsigned)_hda_hdmi.dac,
+                (unsigned)_hda_hdmi.pin);
+        return;
+    }
+    hda_path_t hp = _hda_hp, spk = _hda_spk;
+    int ok = 0;
+    if(hda_find_pin(_hda_fg, 2, &hp.pin) == 0 &&
+       hda_pin_dac(hp.pin, 0, &hp.dac, &hp.sel) == 0 &&
+       hda_find_pin(_hda_fg, 1, &spk.pin) == 0 &&
+       hda_pin_dac(spk.pin, hp.dac, &spk.dac, &spk.sel) == 0) {
+        _hda_hp = hp;
+        _hda_spk = spk;
+        ok = 1;
+    }
+    slog("soundd: alc topology fg=%02x spk dac=%02x pin=%02x sel=%u "
+         "hp dac=%02x pin=%02x sel=%u%s\n",
+            (unsigned)_hda_fg,
+            (unsigned)_hda_spk.dac, (unsigned)_hda_spk.pin,
+            (unsigned)_hda_spk.sel,
+            (unsigned)_hda_hp.dac, (unsigned)_hda_hp.pin,
+            (unsigned)_hda_hp.sel, ok ? "" : " (fallback)");
+}
+
 static int hda_rate_bits(int rate) {
     switch(rate) {
     case 8000: return 0x0500;
@@ -466,40 +630,94 @@ static void hda_irq_setup(void) {
             (unsigned)x86_pci_read32(_pci_bus, _pci_dev, _pci_fn, 0xac));
 }
 
+static int hda_codec_match(uint32_t probed) {
+    if(probed == 0 || probed == 0xffffffffu)
+        return 0;
+    uint16_t vendor = _hdmi ? 0x1002u : 0x10ecu;
+    return ((probed >> 16) & 0xffffu) == vendor;
+}
+
 static int hda_hw_init(void) {
     if(_hw_ok)
         return 0;
-    uint8_t bus = 0, dev = 0, fn = 0;
-    uint64_t bar = 0;
-    uint16_t pci_vendor = _hdmi ? 0x1002u : 0x1022u;
-    uint16_t pci_device = _hdmi ? 0x1640u : 0x15e3u;
     uint32_t codec_id = _hdmi ? 0x1002aa01u : 0x10ec0245u;
-    _hda_va = _hdmi ? HDA_VA_HDMI : HDA_VA_ALC;
     if(_regs == NULL) {
-        if(pci_find_hda(pci_vendor, pci_device, &bus, &dev, &fn, &bar) != 0)
+        hda_cand_t cands[HDA_MAX_CAND];
+        hda_scan_t scan = { cands, 0, HDA_MAX_CAND };
+        x86_pci_walk(hda_pci_collect, &scan);
+        if(scan.count == 0) {
+            slog("soundd: no HDA controller (PCI class 0403)\n");
             return -1;
-        _pci_bus = bus; _pci_dev = dev; _pci_fn = fn;
-        if(syscall3(SYS_MEM_MAP_NOCACHE, _hda_va, (ewokos_addr_t)bar,
-                HDA_BAR_SIZE) != _hda_va)
-            return -1;
-        _regs = (volatile uint8_t *)(uintptr_t)_hda_va;
-    }
-    int ready = 0;
-    for(int attempt = 0; attempt < 100; attempt++) {
-        if(hda_reset(_regs) == 0) {
-            wr32(_regs, HDA_INTCTL, 0);
-            wr32(_regs, HDA_INTSTS, 0xffffffffu);
-            hda_corb_init();
-            if(hda_parm(0, 0x00) == codec_id) {
-                ready = 1;
+        }
+        int ready = 0;
+        for(uint32_t i = 0; i < scan.count; i++) {
+            ewokos_addr_t va = HDA_VA_BASE + (ewokos_addr_t)i * HDA_VA_STRIDE;
+            ewokos_addr_t mapped = syscall3(SYS_MEM_MAP_NOCACHE, va,
+                    (ewokos_addr_t)cands[i].bar, HDA_BAR_SIZE);
+            if(mapped != va) {
+                slog("soundd: hda %04x:%04x bar=%llx map ret=%llx\n",
+                        (unsigned)cands[i].vendor, (unsigned)cands[i].device,
+                        (unsigned long long)cands[i].bar,
+                        (unsigned long long)mapped);
+                continue;
+            }
+            volatile uint8_t* r = (volatile uint8_t *)(uintptr_t)va;
+            uint32_t probed = 0;
+            for(int attempt = 0; attempt < 100; attempt++) {
+                if(hda_reset(r) == 0) {
+                    _regs = r;
+                    wr32(_regs, HDA_INTCTL, 0);
+                    wr32(_regs, HDA_INTSTS, 0xffffffffu);
+                    hda_corb_init();
+                    probed = hda_parm(0, 0x00);
+                    if(hda_codec_match(probed)) {
+                        ready = 1;
+                        break;
+                    }
+                    if(attempt == 0) {
+                        slog("soundd: hda %04x:%04x codec=%08x want=%08x\n",
+                                (unsigned)cands[i].vendor,
+                                (unsigned)cands[i].device,
+                                (unsigned)probed, (unsigned)codec_id);
+                    }
+                    if(probed != 0 && probed != 0xffffffffu)
+                        break;
+                }
+                usleep(2000);
+            }
+            if(ready) {
+                _hda_va = va;
+                _pci_bus = cands[i].bus;
+                _pci_dev = cands[i].dev;
+                _pci_fn = cands[i].fn;
                 break;
             }
+            _regs = NULL;
+            (void)syscall2(SYS_MEM_UNMAP, va, HDA_BAR_SIZE);
         }
-        usleep(2000);
-    }
-    if(!ready) {
-        slog("soundd: hda init failed\n");
-        return -1;
+        if(!ready) {
+            slog("soundd: hda init failed no codec %08x on %u controller(s)\n",
+                    (unsigned)codec_id, (unsigned)scan.count);
+            return -1;
+        }
+    } else {
+        int ready = 0;
+        for(int attempt = 0; attempt < 100; attempt++) {
+            if(hda_reset(_regs) == 0) {
+                wr32(_regs, HDA_INTCTL, 0);
+                wr32(_regs, HDA_INTSTS, 0xffffffffu);
+                hda_corb_init();
+                if(hda_codec_match(hda_parm(0, 0x00))) {
+                    ready = 1;
+                    break;
+                }
+            }
+            usleep(2000);
+        }
+        if(!ready) {
+            slog("soundd: hda init failed\n");
+            return -1;
+        }
     }
     uint8_t *raw = (uint8_t *)dma_alloc(0x24000);
     if(raw == NULL)
@@ -883,42 +1101,43 @@ static void dcn_hdmi_audio_setup(void) {
 }
 
 static int configure_codec(void) {
-    if(hda_verb(0x0705u, 0x01, 0) == 0xffffffffu)
+    hda_load_topology();
+    if(hda_verb(0x0705u, _hda_fg, 0) == 0xffffffffu)
         return -1;
     if(_hdmi) {
-        hda_verb(0x0705u, 0x02, 0);
-        hda_verb(0x0705u, 0x03, 0);
-        hda_verb(0x0707u, 0x03, 0x40);
-        hda_verb16(0x0200u, 0x02, _fmt);
-        hda_verb(0x0706u, 0x02, (uint8_t)(_stream_tag << 4));
-        uint32_t fmt = hda_verb(0x0a00u, 0x02, 0);
-        uint32_t cv = hda_verb(0x0f06u, 0x02, 0);
-        uint32_t pc = hda_verb(0x0f07u, 0x03, 0);
+        hda_verb(0x0705u, _hda_hdmi.dac, 0);
+        hda_verb(0x0705u, _hda_hdmi.pin, 0);
+        hda_verb(0x0707u, _hda_hdmi.pin, 0x40);
+        hda_verb16(0x0200u, _hda_hdmi.dac, _fmt);
+        hda_verb(0x0706u, _hda_hdmi.dac, (uint8_t)(_stream_tag << 4));
+        uint32_t fmt = hda_verb(0x0a00u, _hda_hdmi.dac, 0);
+        uint32_t cv = hda_verb(0x0f06u, _hda_hdmi.dac, 0);
+        uint32_t pc = hda_verb(0x0f07u, _hda_hdmi.pin, 0);
         slog("soundd: hdmi codec fmt=%04x conv=%04x pc=%04x\n",
                 (unsigned)(fmt & 0xffffu), (unsigned)(cv & 0xffffu),
                 (unsigned)(pc & 0xffffu));
         dcn_hdmi_audio_setup();
         return 0;
     }
-    /* speaker: DAC 0x03 -> pin 0x17 */
-    hda_verb(0x0705u, 0x03, 0);
-    hda_verb(0x0705u, 0x17, 0);
-    hda_verb(0x0701u, 0x17, 1);
-    hda_verb16(0x0200u, 0x03, _fmt);
-    hda_verb(0x0706u, 0x03, (uint8_t)(_stream_tag << 4));
-    hda_verb(0x03b0u, 0x03, 0);
-    hda_verb(0x03b0u, 0x17, 0);
-    hda_verb(0x0707u, 0x17, 0x40);
-    /* headphone: DAC 0x02 -> pin 0x21 */
-    hda_verb(0x0705u, 0x02, 0);
-    hda_verb(0x0705u, 0x21, 0);
-    hda_verb(0x0701u, 0x21, 0);
-    hda_verb16(0x0200u, 0x02, _fmt);
-    hda_verb(0x0706u, 0x02, (uint8_t)(_stream_tag << 4));
-    hda_verb(0x03b0u, 0x02, 0);
-    hda_verb(0x03b0u, 0x21, 0);
-    hda_verb(0x0707u, 0x21, 0xc0);
-    hda_verb(0x070cu, 0x21, 0x02);
+    /* speaker: discovered DAC -> pin */
+    hda_verb(0x0705u, _hda_spk.dac, 0);
+    hda_verb(0x0705u, _hda_spk.pin, 0);
+    hda_verb(0x0701u, _hda_spk.pin, _hda_spk.sel);
+    hda_verb16(0x0200u, _hda_spk.dac, _fmt);
+    hda_verb(0x0706u, _hda_spk.dac, (uint8_t)(_stream_tag << 4));
+    hda_verb(0x03b0u, _hda_spk.dac, 0);
+    hda_verb(0x03b0u, _hda_spk.pin, 0);
+    hda_verb(0x0707u, _hda_spk.pin, 0x40);
+    /* headphone: discovered DAC -> pin */
+    hda_verb(0x0705u, _hda_hp.dac, 0);
+    hda_verb(0x0705u, _hda_hp.pin, 0);
+    hda_verb(0x0701u, _hda_hp.pin, _hda_hp.sel);
+    hda_verb16(0x0200u, _hda_hp.dac, _fmt);
+    hda_verb(0x0706u, _hda_hp.dac, (uint8_t)(_stream_tag << 4));
+    hda_verb(0x03b0u, _hda_hp.dac, 0);
+    hda_verb(0x03b0u, _hda_hp.pin, 0);
+    hda_verb(0x0707u, _hda_hp.pin, 0xc0);
+    hda_verb(0x070cu, _hda_hp.pin, 0x02);
     return 0;
 }
 

@@ -11,6 +11,7 @@
 #include <qcom8gen3_gpu_pas.h>
 #include <qcom8gen3_npu.h>
 #include <qcom8gen3_adsp_pas.h>
+#include <qcom8gen3_vpu_pas.h>
 #include "hw_arch.h"
 #include "qcom8gen3_platform.h"
 #include "scm-probe.h"
@@ -61,6 +62,8 @@ ewokos_addr_t platform_control_arch(ewokos_addr_t op, ewokos_addr_t arg,
         return (ewokos_addr_t)platform_control_npu(op, arg, size);
     if((op & 0xffffff00ull) == QCOM8GEN3_ADSP_ABI_BASE)
         return (ewokos_addr_t)platform_control_adsp(op, arg, size);
+    if((op & 0xffffff00ull) == QCOM8GEN3_VPU_ABI_BASE)
+        return (ewokos_addr_t)platform_control_vpu(op, arg, size);
 #ifdef QCOM8GEN3_QEMU_TEST
     (void)op; (void)arg; (void)size;
     return QCOM8GEN3_GPU_PAS_UNSUPPORTED;

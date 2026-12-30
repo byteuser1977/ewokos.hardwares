@@ -4,18 +4,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <ewoksys/syscall.h>
 #include <ewoksys/klog.h>
 #include <ewoksys/charbuf.h>
+#include "log.h"
 
 
-#define RING_BUF_SIZE 4096
+#define RING_BUF_SIZE 16384
 #define TEMP_BUF_SIZE 512
 
 static charbuf_t *LogBuf;
 static char *temp_buf;
 static pthread_mutex_t mutex;
+static char *log_file_path;
 
 void log_init(void){
     LogBuf = charbuf_new(RING_BUF_SIZE);
@@ -51,6 +55,42 @@ void brcm_log(const char *format, ...) {
        concurrent brcm_log() would overwrite it right after unlock */
     sout(temp_buf, (uint32_t)i);
     pthread_mutex_unlock(&mutex);
+}
+
+void brcm_log_set_file(const char *path){
+    if(log_file_path){
+        free(log_file_path);
+        log_file_path = NULL;
+    }
+    if(!path || !path[0])
+        return;
+    log_file_path = strdup(path);
+    if(log_file_path){
+        int fd = open(log_file_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if(fd >= 0)
+            close(fd);
+    }
+}
+
+void brcm_log_flush(void){
+    if(!log_file_path)
+        return;
+    char *buf = brcm_get_log();
+    if(!buf)
+        return;
+    int fd = open(log_file_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if(fd >= 0){
+        size_t len = strlen(buf);
+        while(len > 0){
+            ssize_t n = write(fd, buf, len);
+            if(n <= 0)
+                break;
+            buf += n;
+            len -= (size_t)n;
+        }
+        close(fd);
+    }
+    free(buf);
 }
 
 char* brcm_get_log(void){

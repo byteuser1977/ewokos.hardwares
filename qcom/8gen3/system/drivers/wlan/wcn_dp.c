@@ -15,10 +15,17 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdio.h>
 #include <string.h>
 
 #define DP_BYTES (16u * 1024 * 1024)
+/* In-flight TX depth cap (TX flow control). The firmware TQM wedges under
+ * sustained load when too many frames are queued at once - the tx-stall /
+ * aged-frame freeze the watchdog recovers from. The bandwidth-delay product
+ * at ~8 MB/s with a few-ms WiFi RTT is only ~26 frames, so a cap well below
+ * the 256-cookie pool paces the host without costing throughput while it
+ * keeps the TQM from overflowing; this mirrors the upstream ath11k/ath12k
+ * TX flow-control fix for the same sustained-throughput hang. */
+#define DP_TX_DEPTH 64u
 #define WBM 0xa34000u
 #define REO 0xa38000u
 #define TCL 0xa44000u
@@ -53,7 +60,7 @@ static struct {
     unsigned mac2_filter, rx_filter_sent;
     unsigned links, rx_buffers, tx_buffers;
     unsigned rx_packets,rx_delivered,rx_dropped,rx_stale,refilled,tx_packets,tx_done,tx_errors,tx_generation;
-    unsigned tx_batch,tx_pending, tx_block_space,tx_block_slot;
+    unsigned tx_batch,tx_pending, tx_block_space,tx_block_slot,tx_block_depth;
     unsigned tx_last_source,tx_last_reason,tx_last_info,tx_last_rate,tx_last_count;
     unsigned tx_cookie[256];
     unsigned rx_rate,tx_rate,rx_ht,rx_vht,rx_he,tx_ht,tx_vht,tx_he;
@@ -461,6 +468,7 @@ int wcn_dp_reorder(uint64_t queue,unsigned window,unsigned ssn) {
 }
 int wcn_dp_can_transmit(void) {
     if (!wcn_dp_ready() || !dp_space(dp_find(16))) return 0;
+    if (d.tx_packets - d.tx_done >= DP_TX_DEPTH) return 0;
     for (unsigned i=0;i<256;i++) if (!d.tx_cookie[i]) return 1;
     return 0;
 }
@@ -480,6 +488,14 @@ int wcn_dp_transmit(const void *frame,unsigned bytes,unsigned lmac) {
         d.tx_block_space++;
         if (d.tx_block_space<=4)
             wcn_log("wcn: TX blocked: ring full hw=%u idx=%u\n",dp_hw(r),r->index);
+        return -1;
+    }
+    /* TX flow control: hold the in-flight depth below the cap so the firmware
+     * TQM never overfills and wedges. The caller retries on the next poll. */
+    if (d.tx_packets - d.tx_done >= DP_TX_DEPTH) {
+        d.tx_block_depth++;
+        if (d.tx_block_depth<=4)
+            wcn_log("wcn: TX paced: in-flight depth cap %u reached\n",DP_TX_DEPTH);
         return -1;
     }
     unsigned slot;
@@ -504,6 +520,40 @@ int wcn_dp_transmit(const void *frame,unsigned bytes,unsigned lmac) {
     if (d.tx_batch) d.tx_pending=1;
     else dp_publish(r);
     return (int)cookie;
+}
+
+/* Wedge-time forensic snapshot, taken when the TX watchdog condemns the
+ * engine and BEFORE the restart wipes the rings. The TCL source ring tells
+ * whether the firmware stopped FETCHING descriptors (head below the host
+ * index) or fetched everything and stalled inside the TQM (head caught up,
+ * no WBM releases); the REO destination ring proves whether RX still
+ * advances; the oldest in-flight frame names what the engine choked on.
+ * Read-only: no register writes, no ring mutation. */
+void wcn_dp_wedge_dump(void) {
+    if (!d.active) return;
+    static const unsigned ids[]={16,106,104,0};
+    for (unsigned i=0;i<sizeof(ids)/sizeof(ids[0]);i++) {
+        struct dp_ring *r=dp_find(ids[i]);
+        if (!r) continue;
+        unsigned hw=dp_hw(r)/r->words;
+        unsigned pending=r->dest ? (hw+r->entries-r->index)%r->entries
+                                 : (r->index+r->entries-hw)%r->entries;
+        wcn_log("wedge ring=%u %s sw=%u hw=%u pending=%u\n",
+                r->id,r->dest ? "dst":"src",r->index,hw,pending);
+    }
+    wcn_log("wedge tx=%u/%u err=%u flight=%u\n",
+            d.tx_done,d.tx_packets,d.tx_errors,d.tx_packets-d.tx_done);
+    unsigned head=256,head_age=0;
+    for (unsigned slot=0;slot<256;slot++) {
+        if (!d.tx_cookie[slot]) continue;
+        unsigned age=(d.tx_generation-(d.tx_cookie[slot]>>8))&8191;
+        if (head==256 || age>head_age) { head=slot; head_age=age; }
+    }
+    if (head<256) {
+        const uint8_t *f=d.dma+d.tx_buffers+head*RX_BYTES;
+        wcn_log("wedge head cookie=%u fc=%02x%02x seq=%u type=%02x%02x\n",
+                d.tx_cookie[head],f[0],f[1],(f[22]|((unsigned)f[23]<<8))>>4,f[30],f[31]);
+    }
 }
 
 static int dp_rx_filter(unsigned ring_id, unsigned pdev) {
@@ -629,9 +679,10 @@ void wcn_dp_release(void) {
     memset(&d,0,sizeof(d));
 }
 void wcn_dp_status(char *out,size_t size) {
-    snprintf(out,size,"dp=%u dp_cfg=%u/%u dp_failed=%u dp_bad=%u dp_completed=%u rx=%u/%u drop=%u stale=%u refill=%u rxfree=%u tx=%u/%u tx_errors=%u tx_last_source=%u tx_last_reason=%u tx_last_count=%u tx_last_info=%08x tx_last_rate=%08x",
+    snprintf(out,size,"dp=%u dp_cfg=%u/%u dp_failed=%u dp_bad=%u dp_completed=%u rx=%u/%u drop=%u stale=%u refill=%u rxfree=%u tx=%u/%u tx_errors=%u tx_paced=%u tx_last_source=%u tx_last_reason=%u tx_last_count=%u tx_last_info=%08x tx_last_rate=%08x",
              d.active,d.configured,d.count,d.failed,d.bad,d.completions,
              d.rx_delivered,d.rx_packets,d.rx_dropped,d.rx_stale,d.refilled,d.rx_free_count,d.tx_done,d.tx_packets,d.tx_errors,
+             d.tx_block_depth,
              d.tx_last_source,d.tx_last_reason,d.tx_last_count,d.tx_last_info,d.tx_last_rate);
 }
 /* Appends at pos; returns size once the text no longer fits. */

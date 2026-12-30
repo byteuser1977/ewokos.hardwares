@@ -1,0 +1,34 @@
+# Build outputs
+*.o
+*.d
+*.elf
+*.img
+*.bin
+*.EFI
+.hw-current
+build/
+build_*/
+efi/main.o
+efi/BOOTAA64.EFI
+efi/boot.elf
+efi/initramfs.img
+efi/kernel.bin
+efi/build/
+efi/dist/
+gpu/build/
+tools/glsl2cu/nir2cu
+tools/glsl2cu/vkfsgen
+tools/glsl2cu/vkclgen
+tools/glsl2cu/vkgeomgen
+tools/glsl2cu/clc2glsl
+system/build_aarch64/
+system/ssh_host_rsa_key.pem
+
+# Keep checked-in firmware blobs and the prebuilt RM kernel object.
+!firmware/**/*.bin
+!system/firmware/**/*.bin
+!gpu/nv-kernel-aarch64.o
+
+# Python caches
+__pycache__/
+*.pyc

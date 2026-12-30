@@ -11,4 +11,6 @@
 void log_init(void);
 void brcm_log(const char *format, ...);
 char* brcm_get_log(void);
+void brcm_log_set_file(const char *path);
+void brcm_log_flush(void);
 #endif

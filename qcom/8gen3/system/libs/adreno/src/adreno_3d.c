@@ -810,7 +810,15 @@ static void build_samp_desc(uint32_t *desc, int mag_linear, int min_linear) {
 	uint32_t mag = mag_linear ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST;
 	uint32_t min = min_linear ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST;
 	memset(desc, 0, A6XX_TEX_SAMP_DWORDS * 4u);
-	desc[0] = A6XX_TEX_SAMP_0_XY_MAG(mag) |
+	/* This silicon samples an all-zero sampler dword0 as black: NEAREST
+	 * (0) + REPEAT (0) + LOD 0 leaves every field zero and the TMU returns
+	 * 0 for every tap (measured on 8gen3: a NEAREST-sampled mask read back
+	 * empty while the same texture with LINEAR filters sampled correctly).
+	 * MIPFILTER_LINEAR_NEAR only selects filtering BETWEEN mip levels, and
+	 * this backend exposes exactly one level (MIPLVLS=0, MAX_LOD=0), so the
+	 * bit is semantically inert here and keeps dword0 non-zero. */
+	desc[0] = A6XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR |
+	          A6XX_TEX_SAMP_0_XY_MAG(mag) |
 	          A6XX_TEX_SAMP_0_XY_MIN(min) |
 	          A6XX_TEX_SAMP_0_WRAP_S(A6XX_TEX_REPEAT) |
 	          A6XX_TEX_SAMP_0_WRAP_T(A6XX_TEX_REPEAT) |

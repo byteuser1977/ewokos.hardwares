@@ -28,6 +28,7 @@ BACKEND(aqc113, 2)
 static uint16_t r8125_irq_devid(void) { return 0x1234; }
 static uint32_t r8125_irq_ack(void) { return 0x23; }
 static void r8125_irq_enable(int enable) { (void)enable; }
+static uint32_t r8125_link_gen(void) { return 0x55; }
 #include "dispatch.c"
 static void reset(int a, int b, int c) {
     memset(calls, 0, sizeof(calls));
@@ -46,6 +47,7 @@ int main(void) {
     assert(bsp_eth_init("aqc113") == 0 && _eth_backend == 2);
     assert(!calls[0] && !calls[1] && calls[2] == 1);
     assert(bsp_eth_pending_rx() == 2 && bsp_eth_can_write() == 2);
+    assert(bsp_eth_link_gen() == 0);
     assert(bsp_eth_read(0, 0) == 2 && bsp_eth_write(0, 0) == 2);
     uint8_t mac[6] = {0};
     assert(bsp_eth_read_mac(mac) == 2 && mac[0] == 2);
@@ -57,10 +59,12 @@ int main(void) {
     assert(bsp_eth_init("r8125") == 0 && _eth_backend == 1);
     assert(!calls[0] && calls[1] == 1 && !calls[2]);
     assert(bsp_eth_irq_devid() == 0x1234 && bsp_eth_irq_ack() == 0x23);
+    assert(bsp_eth_link_gen() == 0x55);
     bsp_eth_irq_enable(1);
     reset(0, 0, 0);
     assert(bsp_eth_init("rtl8139") == 0 && _eth_backend == 0);
     assert(bsp_eth_irq_devid() == 0 && bsp_eth_irq_ack() == 0);
+    assert(bsp_eth_link_gen() == 0);
     reset(0, 0, 0);
     assert(bsp_eth_init("invalid") == -1 && !calls[0] && !calls[1] && !calls[2]);
     puts("PASS: Ethernet auto preference/explicit backend/no silent fallback/dispatch (host simulation)");

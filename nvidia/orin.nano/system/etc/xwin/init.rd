@@ -28,7 +28,11 @@
 # fbdisplayd's init, scanning out the kernel-reserved 4K FB (pd.fb) it renders
 # into.  No separate dceprobe launch is needed; fbdisplayd's residency keeps the
 # DCE channels/instance memory alive.
-@export VIC2D_ENABLE=1
+# VIC2D is intentionally OFF by default: the scan-out canvas is cacheable now
+# (g2dd manages coherency around GPU/VIC access), so CPU NEON compositing +
+# dirty-rect pushes are already at panel speed; enabling VIC re-enters the old
+# uncached-blend cost. Opt back in via /tmp/vic2d.cfg=VIC2D_ENABLE=1 to test.
+# @export VIC2D_ENABLE=1
 @export GA10B_ENABLE=1
 @/bin/ipcserv /drivers/orin.nano/g2dd /dev/g2d
 @/bin/ipcserv /drivers/displaymand

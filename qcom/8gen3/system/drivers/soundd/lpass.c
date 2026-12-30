@@ -13,14 +13,21 @@
 #include <string.h>
 #include <stdio.h>
 
+/* EwokOS/aarch64 runs 16 KB pages: SYS_MEM_MAP maps whole 16 KB pages and
+ * aligns both VA and PA down to 16 KB.  The reference's 4 KB-spaced VAs
+ * (LPASS 0x5320000000 + {0,0x1000,0x2000,...}) all collapse into the same
+ * 16 KB page here, so the last mapping in each page won and every earlier
+ * window was silently aliased (the LP_VA window read the SoundWire master's
+ * version/params registers!).  Each block now gets its own 16 KB page slot,
+ * and the register-base VAs below include the block's intra-page offset. */
 #define LP_BASE 0x5320000000ULL
-#define LP_VA (LP_BASE + 0x00000)
-#define LP_WSA (LP_BASE + 0x01000)
-#define LP_SWR (LP_BASE + 0x02000)
-#define LP_CGCR (LP_BASE + 0x04000)
-#define LP_PINS (LP_BASE + 0x05000)
-#define LP_SLEW (LP_BASE + 0x07000)
-#define LP_AMP (LP_BASE + 0x08000)
+#define LP_VA   0x5320000000ULL  /* PA 0x3370000 (16K aligned) */
+#define LP_WSA  0x5320004000ULL  /* PA 0x3240000 (16K aligned) */
+#define LP_SWR  0x5320008000ULL  /* PA 0x3250000 (16K aligned) */
+#define LP_CGCR 0x532000d000ULL  /* PA 0x32a9000 = page PA 0x32a8000 + 0x1000 */
+#define LP_PINS 0x532002a000ULL  /* PA 0x33ca000 = page PA 0x33c8000 + 0x2000 */
+#define LP_SLEW 0x5320036000ULL  /* PA 0x355a000 = page PA 0x3558000 + 0x2000 */
+#define LP_AMP  0x532003a000ULL  /* PA 0xf1b2000 = page PA 0xf1b0000 + 0x2000 */
 #define LP_REQUEST 0x0100100fU
 #define LP_RELEASE 0x01001010U
 #define LP_REQUEST_RSP 0x02001002U
@@ -30,14 +37,20 @@
 #define GK_AUDIO_LPASS_READ(address) (*(volatile uint32_t *)(address))
 #define GK_AUDIO_LPASS_WRITE(address, value) (*(volatile uint32_t *)(address) = (value))
 
-static const struct { uint32_t id; uint8_t core; const char *name; } lp_resources[] = {
-    {1, 1, "macro-core"}, {2, 1, "DCODEC-core"},
-    {0x30c, 0, "TX-mclk"}, {0x30d, 0, "TX-npl"},
-    {0x314, 0, "WSA-mclk"}, {0x315, 0, "WSA-npl"},
+static const struct { uint32_t id; uint8_t core, optional; const char *name; } lp_resources[] = {
+    {1, 1, 0, "macro-core"}, {2, 1, 0, "DCODEC-core"},
+    /* Same table as the validated gaokun3 gaokun-snd: VA votes its own
+     * TX clock pair plus two optional VA root clocks. */
+    {0x30c, 0, 0, "TX-mclk"}, {0x30d, 0, 0, "TX-npl"},
+    {0x30c, 0, 0, "VA-mclk"}, {0x30d, 0, 0, "VA-npl"},
+    {0x314, 0, 0, "WSA-mclk"}, {0x315, 0, 0, "WSA-npl"},
+    {0x307, 0, 1, "VA-mclk"}, {0x308, 0, 1, "VA-2x-mclk"},
 };
 static struct {
     int phase, result, response;
     unsigned acquired, prepared, waiting, saved_count, hold, fw_managed;
+    unsigned cursor, release_cursor, last;
+    uint64_t held;
     uint32_t token, dsp_status, found, slave_status;
     uint8_t devices[3];
     uint64_t deadline;
@@ -98,6 +111,7 @@ static void lp_release(int result)
 {
     lp_restore(); lp.result = result; lp.phase = 4;
     lp.waiting = lp.prepared = 0;
+    lp.release_cursor = sizeof(lp_resources) / sizeof(lp_resources[0]);
 }
 
 int gaokun_audio_lpass_begin(gk_audio_send_fn send, void *context, gk_audio_checkpoint_fn checkpoint)
@@ -194,54 +208,65 @@ void gaokun_audio_lpass_receive(const uint8_t *packet, uint32_t bytes)
             gk_audio_le32(packet + header_bytes) != (lp.phase == 4 ? LP_RELEASE : LP_REQUEST)) return;
     }
     lp.dsp_status = status; lp.response = status ? -1 : 1;
+    slog("8gen3-snd: LPASS rsp opcode=%x status=%x phase=%d\n", opcode, status, lp.phase);
 }
 
 static int lp_map(void)
 {
     static const struct { uint64_t va, pa, bytes; } regions[] = {
-        {LP_VA, 0x3370000, 0x1000}, {LP_WSA, 0x3240000, 0x1000},
-        {LP_SWR, 0x3250000, 0x2000}, {LP_CGCR, 0x32a9000, 0x1000},
-        {LP_PINS, 0x33ca000, 0x2000}, {LP_SLEW, 0x355a000, 0x1000},
-        {LP_AMP, 0xf1b2000, 0x2000},
+        /* page-base VA <- page-base PA, one distinct 16 KB page each */
+        {0x5320000000ULL, 0x3370000ULL, 0x4000}, /* LP_VA   (register base +0) */
+        {0x5320004000ULL, 0x3240000ULL, 0x4000}, /* LP_WSA  (register base +0) */
+        {0x5320008000ULL, 0x3250000ULL, 0x4000}, /* LP_SWR  (register base +0) */
+        {0x532000c000ULL, 0x32a8000ULL, 0x4000}, /* LP_CGCR (register base +0x1000) */
+        {0x5320028000ULL, 0x33c8000ULL, 0x4000}, /* LP_PINS (register base +0x2000) */
+        {0x5320034000ULL, 0x3558000ULL, 0x4000}, /* LP_SLEW (register base +0x2000) */
+        {0x5320038000ULL, 0xf1b0000ULL, 0x4000}, /* LP_AMP  (register base +0x2000) */
     };
     if (lp_stage("LPASS-map")) return -1;
-    for (unsigned i = 0; i < sizeof(regions) / sizeof(regions[0]); i++)
-        if (syscall3(SYS_MEM_MAP, (ewokos_addr_t)regions[i].va,
-                (ewokos_addr_t)regions[i].pa, (ewokos_addr_t)regions[i].bytes)
-                != (ewokos_addr_t)regions[i].va) return -1;
+    for (unsigned i = 0; i < sizeof(regions) / sizeof(regions[0]); i++) {
+        ewokos_addr_t m;
+        slog("8gen3-snd: LPASS map %u va=%llx pa=%llx bytes=%x\n", i,
+             (unsigned long long)regions[i].va,
+             (unsigned long long)regions[i].pa, regions[i].bytes);
+        m = syscall3(SYS_MEM_MAP, (ewokos_addr_t)regions[i].va,
+                (ewokos_addr_t)regions[i].pa, (ewokos_addr_t)regions[i].bytes);
+        slog("8gen3-snd: LPASS map %u -> %llx\n", i, (unsigned long long)m);
+        if (m != (ewokos_addr_t)regions[i].va) return -1;
+    }
     return 0;
 }
 
 static int lp_hardware_start(void)
 {
+    /* The reference's slow durable checkpoints leave ~10 ms after the last
+     * PRM reply before any LPASS MMIO and ~30 ms per stage. */
+    gk_sleep_ns(10000000ULL);
     if (lp_map() || lp_stage("LPASS-fsgen")) return -1;
+    gk_sleep_ns(20000000ULL);
+    slog("8gen3-snd: VA rb 0=%x 4=%x 8=%x 80=%x\n",
+         lp_read(LP_VA), lp_read(LP_VA + 4), lp_read(LP_VA + 8),
+         lp_read(LP_VA + 0x80));
+    slog("8gen3-snd: VA rb 100=%x 14=%x\n",
+         lp_read(LP_VA + 0x100), lp_read(LP_VA + 0x14));
     lp_update(LP_VA, 1, 1); lp_update(LP_VA + 4, 3, 3);
     lp_update(LP_VA + 4, 3, 1); lp_update(LP_VA + 0x80, 2, 2);
     lp_update(LP_VA + 8, 1, 1);
+    slog("8gen3-snd: VA rb after 0=%x 4=%x 8=%x 80=%x\n",
+         lp_read(LP_VA), lp_read(LP_VA + 4), lp_read(LP_VA + 8),
+         lp_read(LP_VA + 0x80));
+    gk_sleep_ns(20000000ULL);
     if (lp_stage("LPASS-WSA-clock")) return -1;
     lp_update(LP_WSA + 0x88, 1, 1);
     lp_update(LP_WSA, 1, 1); lp_update(LP_WSA + 4, 1, 1);
     lp_update(LP_WSA + 8, 3, 1);
-    /* The WSA SoundWire master sits in its audiocc CGCR reset
-     * (0x32a9000+0xb0 bit1, upstream lpasscc-sc8280xp.c
-     * LPASS_AUDIO_SWR_WSA_CGCR) out of firmware.  Reading any SWR register
-     * while that reset is asserted hangs the LPASS bus and wedges the whole
-     * SoC (captured live on tw220), so pulse the reset release BEFORE any
-     * SWR access, like the reference gaokun-snd does at SoundWire-start.
-     * Do NOT add read-back diagnostics here: reads of the VA/CGCR windows
-     * also hung the bus on tw220 (posted writes survive an unclocked domain,
-     * reads do not).  The warm-reboot wedge seen on Q8B is a leftover-state
-     * issue handled by the /etc/snd.lpass gate in backend.c. */
-    if (lp_stage("SoundWire-reset-release")) return -1;
-    /* Blind writes on purpose: on tw220 any READ of the audio-CSR window
-     * (0x32a9000) hangs the LPASS bus, and lp_update() reads before writing.
-     * Posted writes may still land; the fine-grained markers tell whether
-     * the write path itself is alive. */
-    if (lp_stage("CGCR-blind-set")) return -1;
-    lp_write(LP_CGCR + 0xb0, 2);
-    gk_sleep_ns(1000ULL);
-    if (lp_stage("CGCR-blind-clear")) return -1;
-    lp_write(LP_CGCR + 0xb0, 0);
+    /* The reference checkpoint store takes 10-30 ms per stage, so the real
+     * hardware clock tree has time to settle between these register writes.
+     * Give the ADSP-voted macro clocks the same settling time here. */
+    slog("8gen3-snd: WSA rb freq=%x mclk=%x fscnt=%x swr=%x\n",
+         lp_read(LP_WSA + 0x88), lp_read(LP_WSA), lp_read(LP_WSA + 4),
+         lp_read(LP_WSA + 8));
+    gk_sleep_ns(20000000ULL);
     if (lp_stage("SoundWire-controller-read")) return -1;
     uint32_t version = lp_read(LP_SWR), params = lp_read(LP_SWR + 0x100);
     slog("8gen3-snd: WSA SoundWire version=%x params=%x status=%x\n",
@@ -263,6 +288,9 @@ static int lp_hardware_start(void)
     }
     gk_sleep_ns(5000000ULL);
     if (lp_stage("SoundWire-start")) return -1;
+    lp_update(LP_CGCR + 0xb0, 2, 2);
+    gk_sleep_ns(1000ULL);
+    lp_update(LP_CGCR + 0xb0, 2, 0);
     lp_update(LP_SWR + 0x101c, 0xff, 15);
     lp_update(LP_SWR + 0x500, 1, 1);
     lp_update(LP_SWR + 0x204, 0x1ffff, 0x1ffff);
@@ -335,12 +363,12 @@ int gaokun_audio_lpass_poll(void)
     if (lp.phase == 5) return lp.result;
     if (lp.phase <= 0) return -1;
     if (lp.fw_managed) {
-        /* No PRM votes, no register bring-up, no enumeration: the firmware
-         * already holds the clocks and the SoundWire/WSA configuration. */
+        /* Only when /etc/snd.fw is present (never installed on gaokun3). */
         lp.phase = 6;
         return lp_stage("PCM-LPASS-held-firmware") ? -1 : 0;
     }
     if (lp.phase == 2) {
+        slog("8gen3-snd: LPASS hardware start\n");
         if (lp_hardware_start()) lp_release(-1);
         else lp.phase = 3;
         return 1;
@@ -375,33 +403,61 @@ int gaokun_audio_lpass_poll(void)
         }
         return 1;
     }
+    /* PRM vote request (phase 1) / release (phase 4), identical to the
+     * validated gaokun-snd state machine, including optional votes. */
     int release = lp.phase == 4;
+    unsigned count = sizeof(lp_resources) / sizeof(lp_resources[0]);
     if (lp.waiting) {
+        if (!lp.response && gk_now_ns() < lp.deadline) return 1;
         if (!lp.response) {
-            if (gk_now_ns() < lp.deadline) return 1;
-            slog("8gen3-snd: PRM timeout token=%u held=%u; retaining uncertain votes until reboot\n",
-                 lp.token, lp.acquired);
-            lp.phase = -1; return -1;
-        }
-        lp.waiting = lp.prepared = 0; lp.token++;
-        if (lp.response < 0) {
-            if (release) {
-                slog("8gen3-snd: PRM release rejected; retaining %u votes until reboot\n", lp.acquired);
+            if (release || !lp_resources[lp.last].optional) {
+                slog("8gen3-snd: PRM timeout token=%u held=%u; retaining uncertain votes until reboot\n",
+                     lp.token, lp.acquired);
                 lp.phase = -1; return -1;
             }
-            lp_release(-1); return 1;
+            slog("8gen3-snd: optional PRM vote %s timed out; continuing\n",
+                 lp_resources[lp.last].name);
+            lp.waiting = lp.prepared = 0; lp.token++;
+        } else {
+            slog("8gen3-snd: PRM %s token=%u status=%x\n", release ? "release" : "request",
+                 lp.token, lp.dsp_status);
+            lp.waiting = lp.prepared = 0; lp.token++;
+            if (lp.response < 0) {
+                if (release) {
+                    slog("8gen3-snd: PRM release rejected; retaining %u votes until reboot\n", lp.acquired);
+                    lp.phase = -1; return -1;
+                }
+                if (lp_resources[lp.last].optional) {
+                    slog("8gen3-snd: optional PRM vote %s rejected status=%x; continuing\n",
+                         lp_resources[lp.last].name, lp.dsp_status);
+                } else { lp_release(-1); return 1; }
+            } else if (release) {
+                lp.held &= ~(1ULL << lp.last); lp.acquired--;
+            } else {
+                lp.held |= 1ULL << lp.last; lp.acquired++;
+            }
+            slog("8gen3-snd: LPASS vote %s index=%u acquired=%u/%u\n",
+                 release ? "release" : "request", lp.last, lp.acquired, count);
+            if (!release) gk_sleep_ns(5000000ULL);
         }
-        if (release) lp.acquired--; else lp.acquired++;
     }
-    if (!release && lp.acquired == sizeof(lp_resources) / sizeof(lp_resources[0])) {
-        lp.phase = 2; return 1;
-    }
-    if (release && !lp.acquired) {
-        if (lp_stage(lp.result ? "failed-SoundWire-probe" : "SoundWire-probe-complete")) lp.result = -1;
-        lp.phase = 5; return lp.result;
-    }
-    unsigned index = release ? lp.acquired - 1 : lp.acquired;
-    if (!lp.prepared) {
+    unsigned index;
+    if (lp.prepared) {
+        index = lp.last;
+    } else {
+        if (!release && lp.cursor >= count) { lp.phase = 2; return 1; }
+        if (release && !lp.acquired) {
+            if (lp_stage(lp.result ? "failed-SoundWire-probe" : "SoundWire-probe-complete")) lp.result = -1;
+            slog("8gen3-snd: SoundWire probe result=%d; registers restored and PRM votes released; PCM offline\n", lp.result);
+            lp.phase = 5; return lp.result;
+        }
+        if (release) {
+            while (lp.release_cursor && !(lp.held & (1ULL << (lp.release_cursor - 1)))) lp.release_cursor--;
+            if (!lp.release_cursor) { lp.phase = -1; return -1; }
+            index = lp.release_cursor - 1;
+        } else {
+            index = lp.cursor++;
+        }
         char name[64];
         snprintf(name, sizeof(name), "%s-%s-%s", "LPASS", lp_resources[index].name,
                  release ? "release" : "request");
@@ -411,6 +467,7 @@ int gaokun_audio_lpass_poll(void)
             lp.result = -1;
         }
         lp.prepared = 1; lp.deadline = gk_now_ns() + 3000000000ULL;
+        lp.last = index;
     }
     uint8_t packet[80];
     uint32_t bytes = lp_packet(packet, index, release);
@@ -418,6 +475,12 @@ int gaokun_audio_lpass_poll(void)
     if (rc < 0) { lp.phase = -1; return -1; }
     if (rc > 0) {
         if (gk_now_ns() < lp.deadline) return 1;
+        if (!release && lp_resources[index].optional) {
+            slog("8gen3-snd: optional PRM vote %s send timed out; continuing\n",
+                 lp_resources[index].name);
+            lp.prepared = 0;
+            return 1;
+        }
         if (!release) { lp_release(-1); return 1; }
         lp.phase = -1; return -1;
     }

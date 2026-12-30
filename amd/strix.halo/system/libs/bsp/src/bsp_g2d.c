@@ -195,23 +195,12 @@ static int32_t fill_gpu(uint64_t phy, int32_t bw, int32_t bh,
     k.x = (uint32_t)x; k.y = (uint32_t)y;
     k.w = (uint32_t)w; k.h = (uint32_t)h;
     k.color = color;
-    if(alpha) {
-        if(((k.stride | k.x | k.w) & 3u) == 0 && k.w >= 4u)
-            rc = gpu_launch_vec4(g2d_fill_alpha_vec_code,
-                    G2D_FILL_ALPHA_VEC_WORDS,
-                    G2D_FILL_ALPHA_VEC_RSRC1, G2D_FILL_ALPHA_VEC_RSRC2,
-                    G2D_FILL_ALPHA_VEC_RSRC3,
-                    (uint32_t)w, (uint32_t)h, &k, sizeof(k));
-        else
-            rc = gpu_launch(g2d_fill_alpha_code, G2D_FILL_ALPHA_WORDS,
-                    G2D_FILL_ALPHA_RSRC1, G2D_FILL_ALPHA_RSRC2,
-                    G2D_FILL_ALPHA_RSRC3,
-                    (uint32_t)w, (uint32_t)h, &k, sizeof(k));
-    }
-    else if(((k.stride | k.x | k.w) & 3u) == 0 && k.w >= 4u)
-        rc = gpu_launch_vec4(g2d_fill_rect_vec_code, G2D_FILL_RECT_VEC_WORDS,
-                G2D_FILL_RECT_VEC_RSRC1, G2D_FILL_RECT_VEC_RSRC2,
-                G2D_FILL_RECT_VEC_RSRC3,
+    /* The vec4 fill images double-add x*4 in their address setup; use the
+     * scalar fill kernels until those images are regenerated. */
+    if(alpha)
+        rc = gpu_launch(g2d_fill_alpha_code, G2D_FILL_ALPHA_WORDS,
+                G2D_FILL_ALPHA_RSRC1, G2D_FILL_ALPHA_RSRC2,
+                G2D_FILL_ALPHA_RSRC3,
                 (uint32_t)w, (uint32_t)h, &k, sizeof(k));
     else
         rc = gpu_launch(g2d_fill_rect_code, G2D_FILL_RECT_WORDS,

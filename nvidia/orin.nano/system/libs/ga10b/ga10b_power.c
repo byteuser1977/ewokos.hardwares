@@ -78,9 +78,9 @@ int ga10b_power_on(void) {
     if (ga10b.powered)
         return 0;
     if (!ga10b.hw) {
-        klog("ga10b: [dry] bpmp init, pg_on(%d), clk_enable(%d,%d,%d), "
-             "reset %d assert/deassert (GPC1 clk deferred to fuse check)\n",
-             GA10B_PG_GPU, GA10B_CLK_GPUSYS, GA10B_CLK_GPC0,
+        klog("ga10b: [dry] bpmp init, pg_on(%d), clk_enable(%d,%d), "
+             "reset %d assert/deassert (GPC0/GPC1 clks deferred to fuse check)\n",
+             GA10B_PG_GPU, GA10B_CLK_GPUSYS,
              GA10B_CLK_FUSE, GA10B_RESET_GPU);
         ga10b.powered = 1;
         return 0;
@@ -97,7 +97,7 @@ int ga10b_power_on(void) {
     int pgr = bsp_bpmp_pg_get_state(GA10B_PG_GPU, &pgst);
     klog("ga10b: pg(%d) state=%u (query r=%d)\n", GA10B_PG_GPU, pgst, pgr);
     static const uint32_t clks[] = {
-        GA10B_CLK_GPUSYS, GA10B_CLK_GPC0, GA10B_CLK_FUSE
+        GA10B_CLK_GPUSYS, GA10B_CLK_FUSE
     };
     for (uint32_t i = 0; i < sizeof(clks) / sizeof(clks[0]); i++) {
         if (bsp_bpmp_clk_enable(clks[i]) != 0) {
@@ -105,10 +105,10 @@ int ga10b_power_on(void) {
             return -1;
         }
     }
-    /* GPC1CLK is enabled later (ga10b_gpc_clk_init) only when the opt_gpc
-     * fuse says GPC1 exists -- Orin Nano is a 1-GPC part and BPMP rejects
-     * clk_enable(236) on floorswept silicon (nvgpu platform_ga10b_tegra.c
-     * ga10b_tegra_is_clock_available). */
+    /* GPC0CLK/GPC1CLK are enabled later (ga10b_gpc_clk_init) only for live
+     * GPCs per the opt_gpc fuse -- 1-GPC Orin SKUs may floorsweep either GPC0
+     * (clk 41) or GPC1 (clk 236), and BPMP rejects clk_enable on floorswept
+     * silicon (nvgpu platform_ga10b_tegra.c ga10b_tegra_is_clock_available). */
     /* Best-effort: BPMP may deny CCPLEX the GPU reset domain (EACCES) when
      * its power-on sequence already owns/deasserted it.  detect() reading a
      * valid boot_0 is the real arbiter of "GPU out of reset". */
@@ -191,13 +191,14 @@ int ga10b_fuse_read(void) {
     return 0;
 }
 
-/* GPC1 clock is fuse-gated: read NV_PGPU_FUSE_STATUS_OPT_GPC (bit=1 means
- * floorswept) and only enable GPC1CLK when GPC1 exists.  Needs BAR0 mapped
- * + fuse clock on + GPU out of reset, so it runs after ga10b_fuse_read. */
+/* GPC0/GPC1 clocks are fuse-gated: read NV_PGPU_FUSE_STATUS_OPT_GPC
+ * (bit=1 means floorswept) and only enable clocks for live GPCs.  Needs
+ * BAR0 mapped + fuse clock on + GPU out of reset, so it runs after
+ * ga10b_fuse_read. */
 int ga10b_gpc_clk_init(void) {
     if (!ga10b.hw) {
-        klog("ga10b: [dry] gpc clk: assume 2 GPCs, clk_enable(%d)\n",
-             GA10B_CLK_GPC1);
+        klog("ga10b: [dry] gpc clk: assume 2 GPCs, clk_enable(%d,%d)\n",
+             GA10B_CLK_GPC0, GA10B_CLK_GPC1);
         ga10b.gpc_count = 2;
         return 0;
     }
@@ -208,6 +209,12 @@ int ga10b_gpc_clk_init(void) {
         if (!(dis & (1u << i)))
             ga10b.gpc_count++;
     klog("ga10b: opt_gpc_disable=%08x -> %u GPC(s)\n", dis, ga10b.gpc_count);
+    if (!(dis & 1u)) {
+        if (bsp_bpmp_clk_enable(GA10B_CLK_GPC0) != 0) {
+            klog("ga10b: clk_enable(%u) failed\n", GA10B_CLK_GPC0);
+            return -1;
+        }
+    }
     if (!(dis & 2u)) {
         if (bsp_bpmp_clk_enable(GA10B_CLK_GPC1) != 0) {
             klog("ga10b: clk_enable(%u) failed\n", GA10B_CLK_GPC1);

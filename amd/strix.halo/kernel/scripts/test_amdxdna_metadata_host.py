@@ -305,6 +305,15 @@ int amdxdna_mailbox_init(amdxdna_mailbox_t *mb, uintptr_t regs, uint32_t reg_siz
     mb->regs = regs; mb->sram = sram; mb->ready = true; mb->bad = false;
     return 0;
 }
+int amdxdna_mailbox_init_channel(amdxdna_mailbox_t *mb, uintptr_t regs,
+                        uint32_t reg_size, uintptr_t sram, uint32_t sram_size,
+                        uint32_t ttr, uint32_t thr, uint32_t tb, uint32_t ts,
+                        uint32_t rtr, uint32_t rhr, uint32_t rb, uint32_t rsz) {
+    (void)mb; (void)regs; (void)reg_size; (void)sram; (void)sram_size;
+    (void)ttr; (void)thr; (void)tb; (void)ts;
+    (void)rtr; (void)rhr; (void)rb; (void)rsz;
+    return 0;
+}
 int amdxdna_mailbox_call(amdxdna_mailbox_t *mb, uint32_t op, const uint32_t *request,
                         uint32_t size, uint32_t *response, uint32_t capacity) {
     assert(mb == &_mailbox && request && response);
